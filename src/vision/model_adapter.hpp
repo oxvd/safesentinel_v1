@@ -16,6 +16,8 @@ struct PreprocessMeta {
   int input_width = 0;
   int input_height = 0;
   float scale = 1.0F;  // uniform resize factor applied to the source frame
+  float scale_x = 0.0F;  // anisotropic resize factor; 0 falls back to `scale`
+  float scale_y = 0.0F;
   float pad_x = 0.0F;  // letterbox padding in model-input pixels
   float pad_y = 0.0F;
 };

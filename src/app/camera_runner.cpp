@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <set>
 #include <string>
@@ -16,6 +17,7 @@
 #include "core/env.hpp"
 #include "core/result.hpp"
 #include "core/time.hpp"
+#include "evidence/overlay.hpp"
 #include "media/frame_sampler.hpp"
 #include "media/frame_source.hpp"
 #include "rules/rule_engine.hpp"
@@ -30,6 +32,43 @@ std::string default_env_lookup(std::string_view name) {
 
 bool is_rtsp_url(std::string_view url) {
   return url.rfind("rtsp://", 0) == 0 || url.rfind("rtsps://", 0) == 0;
+}
+
+constexpr std::int64_t kLiveMaxFps = 20;
+constexpr std::int64_t kLiveMinIntervalMs = 1000 / kLiveMaxFps;
+constexpr int kLiveMaxWidth = 960;
+constexpr int kLiveJpegQuality = 75;
+
+nlohmann::json build_live_overlay(const VisionPipelineConfig& config,
+                                  const std::vector<track::Track>& tracks, int width, int height,
+                                  std::int64_t wall_ms) {
+  nlohmann::json boxes = nlohmann::json::array();
+  for (const evidence::OverlayBox& box : evidence::overlay_boxes_from_tracks(tracks)) {
+    boxes.push_back(nlohmann::json{{"x1", box.x1},
+                                   {"y1", box.y1},
+                                   {"x2", box.x2},
+                                   {"y2", box.y2},
+                                   {"label", box.label},
+                                   {"highlight", box.highlight}});
+  }
+  nlohmann::json zones = nlohmann::json::array();
+  for (std::size_t i = 0; i < config.zones.size(); ++i) {
+    nlohmann::json points = nlohmann::json::array();
+    for (const geom::Point& point : config.zones[i].polygon) {
+      points.push_back(nlohmann::json::array({point.x, point.y}));
+    }
+    const std::string name =
+        i < config.zone_names.size() ? config.zone_names[i] : config.zones[i].id;
+    zones.push_back(nlohmann::json{{"id", config.zones[i].id},
+                                   {"name", name},
+                                   {"polygon", std::move(points)}});
+  }
+  return nlohmann::json{{"camera_id", config.camera_id},
+                        {"width", width},
+                        {"height", height},
+                        {"captured_wall_ms", wall_ms},
+                        {"boxes", std::move(boxes)},
+                        {"zones", std::move(zones)}};
 }
 
 }  // namespace
@@ -54,7 +93,7 @@ std::string format_event_subjects_json(const std::vector<track::Track>& tracks,
   nlohmann::json subjects = nlohmann::json::array();
   if (!ids.empty()) {
     for (const track::Track& track : tracks) {
-      if (track.state == track::TrackState::removed ||
+      if (track.state != track::TrackState::confirmed ||
           ids.find(track.id) == ids.end()) {
         continue;
       }
@@ -249,6 +288,7 @@ void CameraRunner::run() {
       std::uint64_t analysis_seq = 0;
       std::int64_t last_timeline_ms = 0;
       std::int64_t last_preview_mono_ms = -1'000'000;
+      std::int64_t last_live_mono_ms = -1'000'000;
       const core::MetricLabels labels{{"camera_id", config_.id}};
 
       const auto drain_inference = [&]() {
@@ -272,7 +312,7 @@ void CameraRunner::run() {
                                       const std::vector<std::uint64_t>& subject_ids) {
         std::vector<evidence::OverlayBox> boxes;
         for (const track::Track& track : tracks) {
-          if (track.state == track::TrackState::removed) {
+          if (track.state != track::TrackState::confirmed) {
             continue;
           }
           evidence::OverlayBox box;
@@ -283,7 +323,7 @@ void CameraRunner::run() {
           box.label = track.class_name + " #" + std::to_string(track.id);
           const bool is_subject =
               std::find(subject_ids.begin(), subject_ids.end(), track.id) != subject_ids.end();
-          box.highlight = is_subject || track.state == track::TrackState::confirmed;
+          box.highlight = is_subject;
           boxes.push_back(std::move(box));
         }
         return boxes;
@@ -445,6 +485,36 @@ void CameraRunner::run() {
         const bool got_frame = source.read(frame, 100);
         drain_inference();
         if (got_frame) {
+          // Smooth live dashboard stream: encode clean video frames only while
+          // at least one authenticated viewer is connected; detection/overlay
+          // cadence remains independent at analysis_fps.
+          if (options_.preview_hub != nullptr &&
+              options_.preview_hub->live_wanted(config_.id)) {
+            const std::int64_t live_mono = core::mono_now_ms();
+            if (live_mono - last_live_mono_ms >= kLiveMinIntervalMs) {
+              last_live_mono_ms = live_mono;
+              const std::int64_t live_wall_ms =
+                  frame.recv_wall_ms > 0 ? frame.recv_wall_ms : core::utc_now_ms();
+              const std::string live_jpeg = api::render_live_jpeg(
+                  frame.bgr, active_config->privacy_masks, kLiveMaxWidth, kLiveJpegQuality);
+              if (!live_jpeg.empty()) {
+                int out_width = frame.bgr.cols;
+                int out_height = frame.bgr.rows;
+                if (out_width > kLiveMaxWidth) {
+                  const double scale =
+                      static_cast<double>(kLiveMaxWidth) / static_cast<double>(out_width);
+                  out_height = std::max(
+                      1, static_cast<int>(std::lround(static_cast<double>(out_height) * scale)));
+                  out_width = kLiveMaxWidth;
+                }
+                options_.preview_hub->publish_live(config_.id, live_jpeg, out_width,
+                                                   out_height, live_wall_ms);
+                if (metrics_ != nullptr) {
+                  metrics_->increment("live_frames_encoded", labels, 1);
+                }
+              }
+            }
+          }
           const media::FrameSelection selection = sampler->select(frame);
           if (selection.evidence && options_.evidence_service != nullptr) {
             evidence::EvidenceFrameInput evidence_input;
@@ -477,6 +547,12 @@ void CameraRunner::run() {
                 pipeline->evaluate_rules(timeline_ms, wall_ms);
             const std::vector<track::Track> tracks_snapshot = pipeline->tracker().tracks();
             persist_events(events, wall_ms, frame.bgr, tracks_snapshot);
+            if (options_.preview_hub != nullptr &&
+                options_.preview_hub->live_wanted(config_.id)) {
+              const nlohmann::json overlay = build_live_overlay(
+                  *active_config, tracks_snapshot, frame.bgr.cols, frame.bgr.rows, wall_ms);
+              options_.preview_hub->publish_overlay(config_.id, overlay.dump());
+            }
             if (options_.preview_hub != nullptr && options_.preview_hub->wanted(config_.id)) {
               const std::int64_t mono_now = core::mono_now_ms();
               if (mono_now - last_preview_mono_ms >= 350) {

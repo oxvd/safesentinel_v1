@@ -310,6 +310,44 @@ TEST(TrackerTest, GreedyFallbackHandlesMultipleObjects) {
   EXPECT_GT(tracks[1].box.center_x(), 0.6F);
 }
 
+TEST(TrackerTest, CenterDistanceFallbackRecoversFastMotionWhenIoUFails) {
+  TrackerOptions options = default_options();
+  options.center_distance_gate = 0.25F;
+  Tracker tracker(options, {});
+  const std::int64_t times[3] = {0, 333, 666};
+  for (int i = 0; i < 3; ++i) {
+    tracker.update({make_detection(0, "person", 0.9F, 0.20F, 0.40F)}, times[i]);
+  }
+  ASSERT_EQ(tracker.tracks().size(), 1U);
+  ASSERT_EQ(tracker.tracks()[0].state, TrackState::confirmed);
+  EXPECT_TRUE(tracker.has_live_tracks());
+
+  // Jump 0.17 widths: no IoU overlap with the predicted box, but inside the
+  // configured center-distance gate, so identity is preserved.
+  tracker.update({make_detection(0, "person", 0.9F, 0.37F, 0.40F)}, 999);
+  const auto tracks = tracker.tracks();
+  ASSERT_EQ(tracks.size(), 1U);
+  EXPECT_EQ(tracks[0].id, 1U);
+  EXPECT_EQ(tracks[0].state, TrackState::confirmed);
+  EXPECT_EQ(tracks[0].hits, 4U);
+  EXPECT_GT(tracks[0].box.center_x(), 0.22F);
+}
+
+TEST(TrackerTest, CenterDistanceFallbackRejectsClassMismatch) {
+  TrackerOptions options = default_options();
+  options.center_distance_gate = 0.25F;
+  Tracker tracker(options, {});
+  tracker.update({make_detection(0, "person", 0.9F, 0.20F, 0.40F)}, 0);
+  tracker.update({make_detection(0, "person", 0.9F, 0.20F, 0.40F)}, 333);
+  tracker.update({make_detection(0, "person", 0.9F, 0.20F, 0.40F)}, 666);
+  tracker.update({make_detection(2, "car", 0.9F, 0.37F, 0.40F)}, 999);
+  const auto tracks = tracker.tracks();
+  ASSERT_EQ(tracks.size(), 2U);
+  EXPECT_EQ(tracks[0].id, 1U);
+  EXPECT_EQ(tracks[1].id, 2U);
+  EXPECT_EQ(tracks[1].class_name, "car");
+}
+
 TEST(TrackerTest, ValidatesOptionsResetsAndStateNames) {
   auto bad = default_options();
   bad.min_hits_to_confirm = 0;
@@ -333,6 +371,10 @@ TEST(TrackerTest, ValidatesOptionsResetsAndStateNames) {
 
   bad = default_options();
   bad.low_score_threshold = 0.8F;
+  EXPECT_THROW(Tracker{bad}, std::invalid_argument);
+
+  bad = default_options();
+  bad.center_distance_gate = 1.5F;
   EXPECT_THROW(Tracker{bad}, std::invalid_argument);
 
   EXPECT_EQ(to_string(TrackState::tentative), "tentative");

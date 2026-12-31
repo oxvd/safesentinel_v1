@@ -23,8 +23,9 @@ struct ClipEncodeRequest {
   int fps = 5;
 };
 
-// Codec boundary (Sections 6.11, 17.1 O-04): primary OpenH264 H.264 encoder
-// with FFmpeg native MPEG-4 / MJPEG fallback. No GPL codecs.
+// Codec boundary (Sections 6.11, 17.1 O-04): primary OpenH264 H.264 encoder,
+// optional libx264 H.264 fallback for browser-playable MP4 when OpenH264 is
+// not present, then FFmpeg native MPEG-4 / MJPEG fallback.
 // Implementations finalize atomically (temp file -> close/sync -> rename).
 class ClipEncoder {
  public:

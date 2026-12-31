@@ -69,6 +69,18 @@ TEST(FrameSamplerTest, SamplesLowFpsInputEvenly) {
   EXPECT_LE(analysis, 31);
 }
 
+TEST(FrameSamplerTest, EqualRateRoundedTimestampsDoNotDropFrames) {
+  // A 12 FPS source rounded to whole milliseconds alternates 83/84 ms steps.
+  // 12 FPS evidence capture must select every decoded frame.
+  FrameSampler sampler(3.0, 12.0);
+  int evidence = 0;
+  for (int i = 0; i < 36; ++i) {
+    const std::int64_t pts = (i * 1000LL + 6) / 12;
+    evidence += sampler.select(make_frame(pts)).evidence ? 1 : 0;
+  }
+  EXPECT_EQ(evidence, 36);
+}
+
 TEST(FrameSamplerTest, DisabledRatesNeverSelect) {
   FrameSampler sampler(0.0, 0.0);
   for (int i = 0; i < 10; ++i) {

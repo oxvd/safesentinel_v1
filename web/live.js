@@ -11,11 +11,11 @@
     overview: null,
     cameraKey: '',
     listKey: '',
-    previewUrls: {},
-    previewBusy: {},
-    previewWaiting: {},
+    mux: null,
+    overlays: {},
+    overlayBusy: {},
     overviewTimer: null,
-    previewTimer: null,
+    overlayTimer: null,
     clockTimer: null,
     modalEventId: null,
     modalEvent: null,
@@ -157,10 +157,13 @@
     tile.appendChild(head);
 
     var view = el('div', 'live-camera-view');
-    var img = el('img', 'hidden');
+    var img = el('img', 'live-video hidden');
     img.alt = (camera.name || camera.id) + ' live view';
-    var placeholder = el('div', 'live-camera-placeholder', 'Waiting for live picture…');
+    var canvas = el('canvas', 'live-overlay hidden');
+    canvas.setAttribute('aria-hidden', 'true');
+    var placeholder = el('div', 'live-camera-placeholder', 'Connecting live view…');
     view.appendChild(img);
+    view.appendChild(canvas);
     view.appendChild(placeholder);
     tile.appendChild(view);
 
@@ -181,8 +184,12 @@
       badge.classList.toggle('offline', stateText !== 'streaming');
     }
     var placeholder = tile.querySelector('.live-camera-placeholder');
-    if (placeholder && camera.state !== 'streaming' && !tile.dataset.hasPreview) {
-      placeholder.textContent = camera.state === 'unknown' ? 'Connecting…' : 'Camera offline';
+    if (camera.state !== 'streaming') {
+      clearTileMedia(camera.id);
+      if (placeholder) {
+        placeholder.classList.remove('hidden');
+        placeholder.textContent = camera.state === 'unknown' ? 'Connecting…' : 'Camera offline';
+      }
     }
   }
 
@@ -195,6 +202,7 @@
     var key = cameras.map(function (c) { return c.id; }).join('|');
     if (key !== state.cameraKey) {
       state.cameraKey = key;
+      stopMux();
       clear(grid);
       if (cameras.length === 0) {
         var empty = el('div', 'live-empty');
@@ -217,9 +225,10 @@
       var tile = grid.querySelector('[data-camera-id="' + String(camera.id).replace(/"/g, '\\"') + '"]');
       if (tile) { updateCameraTile(tile, camera); }
     });
+    syncLiveMux();
   }
 
-  function previewTile(cameraId) {
+  function tileForCamera(cameraId) {
     var grid = $('live-cameras');
     if (!grid) { return null; }
     var tiles = grid.querySelectorAll('[data-camera-id]');
@@ -229,49 +238,293 @@
     return null;
   }
 
-  async function pollPreview(camera) {
-    if (state.previewBusy[camera.id]) { return; }
-    if (camera.state !== 'streaming') { return; }
-    state.previewBusy[camera.id] = true;
-    try {
-      var response = await fetch('/api/cameras/' + encodeURIComponent(camera.id) + '/preview.jpg?t=' + Date.now(), {
-        credentials: 'same-origin', cache: 'no-store'
-      });
-      if (response.status === 401) { window.location.href = '/'; return; }
-      if (!response.ok) {
-        state.previewWaiting[camera.id] = true;
-        return;
-      }
-      var blob = await response.blob();
-      if (!blob || blob.size === 0) { return; }
-      var url = URL.createObjectURL(blob);
-      var old = state.previewUrls[camera.id];
-      state.previewUrls[camera.id] = url;
-      var tile = previewTile(camera.id);
-      if (tile) {
-        var img = tile.querySelector('img');
-        var placeholder = tile.querySelector('.live-camera-placeholder');
-        if (img) {
-          img.src = url;
-          img.classList.remove('hidden');
-          tile.dataset.hasPreview = '1';
-        }
-        if (placeholder) { placeholder.classList.add('hidden'); }
-      }
-      if (old) { try { URL.revokeObjectURL(old); } catch (err) { /* ignore */ } }
-      state.previewWaiting[camera.id] = false;
-    } catch (err) {
-      /* keep last frame or placeholder; retry on the next tick */
-    } finally {
-      state.previewBusy[camera.id] = false;
+  function cameraById(cameraId) {
+    var list = (state.overview && state.overview.camera_list) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === cameraId) { return list[i]; }
+    }
+    return null;
+  }
+
+  function revokeTileUrl(tile) {
+    var img = tile && tile.querySelector('img.live-video');
+    if (!img) { return; }
+    var oldUrl = img.dataset.objectUrl;
+    img.dataset.objectUrl = '';
+    if (oldUrl) { try { URL.revokeObjectURL(oldUrl); } catch (err) { /* ignore */ } }
+  }
+
+  function clearTileMedia(cameraId, placeholderText) {
+    var tile = tileForCamera(cameraId);
+    if (!tile) { return; }
+    var img = tile.querySelector('img.live-video');
+    var canvas = tile.querySelector('canvas.live-overlay');
+    revokeTileUrl(tile);
+    if (img) {
+      img.classList.add('hidden');
+      img.removeAttribute('src');
+    }
+    if (canvas) {
+      canvas.classList.add('hidden');
+      var ctx = canvas.getContext('2d');
+      if (ctx) { ctx.clearRect(0, 0, canvas.width, canvas.height); }
+    }
+    var placeholder = tile.querySelector('.live-camera-placeholder');
+    if (placeholder) {
+      placeholder.classList.remove('hidden');
+      placeholder.textContent = placeholderText || 'Live view paused';
     }
   }
 
-  function pollPreviews() {
+  function showLiveFrame(cameraId, jpegBytes) {
+    var tile = tileForCamera(cameraId);
+    if (!tile) { return; }
+    var img = tile.querySelector('img.live-video');
+    if (!img) { return; }
+    var blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+    var url = URL.createObjectURL(blob);
+    var oldUrl = img.dataset.objectUrl;
+    img.dataset.objectUrl = url;
+    img.src = url;
+    img.classList.remove('hidden');
+    var canvas = tile.querySelector('canvas.live-overlay');
+    if (canvas) { canvas.classList.remove('hidden'); }
+    var placeholder = tile.querySelector('.live-camera-placeholder');
+    if (placeholder) { placeholder.classList.add('hidden'); }
+    tile.dataset.hasPreview = '1';
+    if (oldUrl) {
+      setTimeout(function () {
+        try { URL.revokeObjectURL(oldUrl); } catch (err) { /* ignore */ }
+      }, 1000);
+    }
+  }
+
+  function appendBytes(a, b) {
+    if (!a || !a.length) { return b.slice(); }
+    var out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function indexOfBytes(haystack, needle, from) {
+    outer:
+    for (var i = from; i <= haystack.length - needle.length; i++) {
+      for (var j = 0; j < needle.length; j++) {
+        if (haystack[i + j] !== needle[j]) { continue outer; }
+      }
+      return i;
+    }
+    return -1;
+  }
+
+  function decodeAsciiBytes(bytes) {
+    var text = '';
+    for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+    return text;
+  }
+
+  var kMuxBoundary = [45, 45, 115, 115, 102, 114, 97, 109, 101, 13, 10]; // --ssframe\r\n
+  var kMuxHeaderEnd = [13, 10, 13, 10];
+
+  function consumeMuxBytes(buffer) {
+    var offset = 0;
+    for (;;) {
+      var start = indexOfBytes(buffer, kMuxBoundary, offset);
+      if (start < 0) {
+        var keep = Math.min(buffer.length, kMuxBoundary.length - 1);
+        return buffer.slice(buffer.length - keep);
+      }
+      var headerStart = start + kMuxBoundary.length;
+      var headerEnd = indexOfBytes(buffer, kMuxHeaderEnd, headerStart);
+      if (headerEnd < 0) { return buffer.slice(start); }
+      var headerText = decodeAsciiBytes(buffer.subarray(headerStart, headerEnd));
+      var lengthMatch = /Content-Length:\s*(\d+)/i.exec(headerText);
+      var cameraMatch = /X-Camera-Id:\s*([^\r\n;]+)/i.exec(headerText);
+      if (!lengthMatch || !cameraMatch) {
+        offset = headerEnd + kMuxHeaderEnd.length;
+        continue;
+      }
+      var length = Number(lengthMatch[1]);
+      var dataStart = headerEnd + kMuxHeaderEnd.length;
+      var dataEnd = dataStart + length;
+      if (!isFinite(length) || length <= 0 || buffer.length < dataEnd + 2) {
+        return buffer.slice(start);
+      }
+      showLiveFrame(cameraMatch[1].trim(), buffer.slice(dataStart, dataEnd));
+      offset = dataEnd + 2;
+    }
+  }
+
+  function stopMux() {
+    var mux = state.mux;
+    state.mux = null;
+    if (mux) {
+      mux.active = false;
+      if (mux.retryTimer) { clearTimeout(mux.retryTimer); mux.retryTimer = null; }
+      try { mux.controller.abort(); } catch (err) { /* ignore */ }
+    }
+    var list = (state.overview && state.overview.camera_list) || [];
+    list.forEach(function (camera) {
+      if (camera) { clearTileMedia(camera.id, 'Live view paused'); }
+    });
+  }
+
+  function startMux(cameraIds, key) {
+    if (state.mux || document.hidden || cameraIds.length === 0) { return; }
+    var mux = { active: true, key: key, controller: new AbortController(), retryTimer: null };
+    state.mux = mux;
+    (async function readMux() {
+      try {
+        var response = await fetch('/api/live/stream.mjpg?cameras=' + encodeURIComponent(cameraIds.join(',')),
+          { credentials: 'same-origin', cache: 'no-store', signal: mux.controller.signal });
+        if (response.status === 401) { window.location.href = '/'; return; }
+        if (!response.ok || !response.body) { throw new Error('Live stream unavailable'); }
+        var reader = response.body.getReader();
+        var buffer = new Uint8Array(0);
+        while (mux.active) {
+          var chunk = await reader.read();
+          if (chunk.done) { break; }
+          buffer = appendBytes(buffer, chunk.value);
+          buffer = consumeMuxBytes(buffer);
+        }
+      } catch (err) {
+        /* reconnect below unless aborted */
+      }
+      if (!mux.active || state.mux !== mux) { return; }
+      mux.active = false;
+      state.mux = null;
+      var list = (state.overview && state.overview.camera_list) || [];
+      list.forEach(function (camera) {
+        if (camera && camera.state === 'streaming') {
+          clearTileMedia(camera.id, 'Reconnecting live view…');
+        }
+      });
+      mux.retryTimer = setTimeout(function () {
+        if (state.mux === mux) { return; }
+        syncLiveMux();
+      }, 1500);
+    })();
+  }
+
+  function syncLiveMux() {
+    if (document.hidden) {
+      stopMux();
+      return;
+    }
+    var list = (state.overview && state.overview.camera_list) || [];
+    var streaming = list.filter(function (camera) { return camera && camera.state === 'streaming'; });
+    if (!list.length || !streaming.length) {
+      stopMux();
+      return;
+    }
+    var key = list.map(function (camera) { return camera.id; }).join('|');
+    if (state.mux && state.mux.active && state.mux.key === key) { return; }
+    stopMux();
+    startMux(list.map(function (camera) { return camera.id; }), key);
+  }
+
+  function drawLiveOverlay(cameraId, overlay) {
+    var tile = tileForCamera(cameraId);
+    if (!tile) { return; }
+    var canvas = tile.querySelector('canvas.live-overlay');
+    if (!canvas) { return; }
+    var rect = canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) { return; }
+    var dpr = window.devicePixelRatio || 1;
+    var pixelW = Math.max(1, Math.round(rect.width * dpr));
+    var pixelH = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    var ctx = canvas.getContext('2d');
+    if (!ctx) { return; }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    if (!overlay) { return; }
+    var sourceW = Number(overlay.width) || 16;
+    var sourceH = Number(overlay.height) || 9;
+    var scale = Math.min(rect.width / sourceW, rect.height / sourceH);
+    var drawW = sourceW * scale;
+    var drawH = sourceH * scale;
+    var offsetX = (rect.width - drawW) / 2;
+    var offsetY = (rect.height - drawH) / 2;
+    function px(x) { return offsetX + Number(x || 0) * drawW; }
+    function py(y) { return offsetY + Number(y || 0) * drawH; }
+
+    (overlay.zones || []).forEach(function (zone) {
+      var polygon = zone && zone.polygon;
+      if (!polygon || polygon.length < 3) { return; }
+      ctx.beginPath();
+      polygon.forEach(function (point, index) {
+        if (index === 0) { ctx.moveTo(px(point[0]), py(point[1])); }
+        else { ctx.lineTo(px(point[0]), py(point[1])); }
+      });
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.10)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.9)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (zone.name) {
+        ctx.font = '11px system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = 'rgba(6, 18, 14, 0.78)';
+        var labelW = ctx.measureText(String(zone.name)).width + 8;
+        var zx = Math.min(rect.width - labelW - 2, Math.max(2, px(polygon[0][0])));
+        var zy = Math.min(rect.height - 18, Math.max(2, py(polygon[0][1])));
+        ctx.fillRect(zx, zy, labelW, 15);
+        ctx.fillStyle = '#6ee7b7';
+        ctx.fillText(String(zone.name), zx + 4, zy + 11);
+      }
+    });
+
+    (overlay.boxes || []).forEach(function (box) {
+      var x1 = px(box.x1), y1 = py(box.y1), x2 = px(box.x2), y2 = py(box.y2);
+      if (x2 - x1 < 1 || y2 - y1 < 1) { return; }
+      var color = box.highlight ? '#fb923c' : '#22c55e';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      if (box.label) {
+        ctx.font = '11px system-ui, -apple-system, sans-serif';
+        var textW = ctx.measureText(String(box.label)).width + 8;
+        var textTop = Math.max(0, y1 - 16);
+        ctx.fillStyle = color;
+        ctx.fillRect(x1, textTop, textW, 15);
+        ctx.fillStyle = '#07110d';
+        ctx.fillText(String(box.label), x1 + 4, textTop + 11);
+      }
+    });
+  }
+
+  async function pollOverlay(camera) {
+    if (state.overlayBusy[camera.id]) { return; }
+    if (camera.state !== 'streaming') { return; }
+    state.overlayBusy[camera.id] = true;
+    try {
+      var response = await fetch('/api/cameras/' + encodeURIComponent(camera.id) + '/live/overlay?t=' + Date.now(), {
+        credentials: 'same-origin', cache: 'no-store'
+      });
+      if (response.status === 401) { window.location.href = '/'; return; }
+      if (!response.ok) { return; }
+      var overlay = await response.json();
+      state.overlays[camera.id] = overlay;
+      drawLiveOverlay(camera.id, overlay);
+    } catch (err) {
+      /* keep the last overlay until the next poll */
+    } finally {
+      state.overlayBusy[camera.id] = false;
+    }
+  }
+
+  function pollOverlays() {
     if (document.hidden) { return; }
     var overview = state.overview;
     if (!overview) { return; }
-    (overview.camera_list || []).forEach(function (camera) { pollPreview(camera); });
+    (overview.camera_list || []).forEach(function (camera) { pollOverlay(camera); });
   }
 
   function makeAlertItem(card, recent) {
@@ -572,6 +825,14 @@
     document.addEventListener('keydown', function (event) {
       if (event.key === 'Escape' && state.modalEventId) { closeModal(); }
     });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        stopMux();
+        return;
+      }
+      syncLiveMux();
+      pollOverlays();
+    });
   }
 
   async function boot() {
@@ -593,15 +854,16 @@
     state.clockTimer = setInterval(updateClock, 1000);
     await refreshOverview();
     state.overviewTimer = setInterval(refreshOverview, 2500);
-    state.previewTimer = setInterval(pollPreviews, 1000);
+    state.overlayTimer = setInterval(pollOverlays, 250);
+    pollOverlays();
     var match = /(?:^|[#&])event=([^&]+)/.exec(window.location.hash || '');
     if (match) { openEvent(decodeURIComponent(match[1])); }
   }
 
   window.addEventListener('beforeunload', function () {
-    Object.keys(state.previewUrls).forEach(function (key) {
-      try { URL.revokeObjectURL(state.previewUrls[key]); } catch (err) { /* ignore */ }
-    });
+    stopMux();
+    if (state.overviewTimer) { clearInterval(state.overviewTimer); }
+    if (state.overlayTimer) { clearInterval(state.overlayTimer); }
   });
 
   if (document.readyState === 'loading') {

@@ -22,6 +22,7 @@ using sentinel::vision::ModelFamily;
 using sentinel::vision::ModelSpec;
 using sentinel::vision::Normalization;
 using sentinel::vision::OnnxRuntimeBackend;
+using sentinel::vision::ResizeMode;
 using sentinel::vision::TensorLayout;
 
 namespace {
@@ -99,6 +100,24 @@ TEST(DetectorModelTest, LoadsTinyContractModelAndRunsBackend) {
   EXPECT_EQ(second.size(), 2U);
   EXPECT_EQ(backend.inference_count(), 2U);
   EXPECT_EQ(backend.decode_errors(), 0U);
+}
+
+TEST(DetectorModelTest, BackendAppliesStretchResizeMode) {
+  ModelSpec spec = tiny_spec();
+  spec.resize_mode = ResizeMode::stretch;
+  auto loaded = DetectorModel::load(spec);
+  ASSERT_TRUE(loaded.ok()) << loaded.error().describe();
+  OnnxRuntimeBackend backend(loaded.value());
+  // 160x120 stretched to 64x64 scales y by 64/120 (not min(64/160,64/120)):
+  // the tiny contract model emits a 16..48 x 24..48 pixel box.
+  cv::Mat frame(120, 160, CV_8UC3, cv::Scalar(10, 20, 30));
+  const std::vector<Detection> detections = backend.detect(frame);
+  ASSERT_EQ(detections.size(), 2U) << "decode_errors=" << backend.decode_errors();
+  EXPECT_NEAR(detections[0].x1, 0.25F, 1e-5F);
+  EXPECT_NEAR(detections[0].y1, 0.375F, 1e-5F);
+  EXPECT_NEAR(detections[0].x2, 0.75F, 1e-5F);
+  EXPECT_NEAR(detections[0].y2, 0.75F, 1e-5F);
+  EXPECT_NEAR(detections[0].anchor_y, 0.75F, 1e-5F);
 }
 
 TEST(DetectorModelTest, LoadsWhenWarmupIsDisabled) {

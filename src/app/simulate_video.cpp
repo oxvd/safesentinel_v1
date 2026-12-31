@@ -40,7 +40,7 @@ using nlohmann::ordered_json;
 
 constexpr int kMediaOnlyWidth = 640;
 constexpr int kMediaOnlyHeight = 360;
-constexpr int kSimulationTimeoutMs = 30000;
+constexpr int kSimulationTimeoutMs = 300000;
 // Deterministic wall-clock origin for offline simulation timestamps so event
 // rows / summaries are reproducible across runs (2026-01-01T00:00:00Z).
 constexpr std::int64_t kSimulationEpochUtcMs = 1767225600000;
@@ -173,6 +173,7 @@ int run_simulate_video(const std::filesystem::path& video_path, std::ostream& ou
   std::int64_t last_pts_ms = 0;
   bool have_pts = false;
   std::int64_t last_analysis_timeline_ms = 0;
+  ordered_json observations = ordered_json::array();
   std::shared_ptr<vision::DetectorModel> model;
   std::unique_ptr<vision::OnnxRuntimeBackend> backend;
   std::unique_ptr<CameraPipeline> pipeline;
@@ -255,11 +256,27 @@ int run_simulate_video(const std::filesystem::path& video_path, std::ostream& ou
                 simulation_clock->store(wall_ms);
                 const CameraPipeline::PreparedFrame prepared =
                     pipeline->prepare(frame.bgr, timeline_ms);
+                ordered_json observation = ordered_json::object();
+                observation["timeline_ms"] = timeline_ms;
+                observation["detector_ran"] = prepared.decision.run_detector;
+                ordered_json frame_detections = ordered_json::array();
                 if (prepared.decision.run_detector) {
                   const std::vector<vision::Detection> detections =
                       backend->detect(prepared.analysis);
+                  for (const vision::Detection& detection : detections) {
+                    frame_detections.push_back(ordered_json{
+                        {"class_id", detection.class_id},
+                        {"class_name", detection.class_name},
+                        {"score", detection.score},
+                        {"x1", detection.x1},
+                        {"y1", detection.y1},
+                        {"x2", detection.x2},
+                        {"y2", detection.y2}});
+                  }
                   pipeline->apply_detections(detections, timeline_ms);
                 }
+                observation["detections"] = std::move(frame_detections);
+                observations.push_back(std::move(observation));
                 std::vector<rules::RuleEvent> events =
                     pipeline->evaluate_rules(timeline_ms, wall_ms);
                 all_events.insert(all_events.end(), std::make_move_iterator(events.begin()),
@@ -328,6 +345,8 @@ int run_simulate_video(const std::filesystem::path& video_path, std::ostream& ou
     summary["backend_decode_errors"] = backend_decode_errors;
     summary["lighting_events"] =
         pipeline != nullptr ? pipeline->motion_gate().lighting_events() : 0;
+    summary["tracks_confirmed_total"] =
+        pipeline != nullptr ? pipeline->tracker().total_confirmed() : 0;
   }
   if (pipeline != nullptr) {
     ordered_json tracks_json = ordered_json::array();
@@ -355,6 +374,7 @@ int run_simulate_video(const std::filesystem::path& video_path, std::ostream& ou
         }
       }
     }
+    summary["observations"] = std::move(observations);
     summary["tracks"] = std::move(tracks_json);
     summary["zones"] = std::move(zones_json);
     ordered_json events_json = ordered_json::array();

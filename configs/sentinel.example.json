@@ -29,6 +29,7 @@
       "min_blob_area_ratio": 0.0015,
       "active_hold_seconds": 6,
       "heartbeat_seconds": 5,
+      "track_keepalive_seconds": 1.0,
       "lighting_change_ratio": 0.45,
       "lighting_cooldown_ms": 1500,
       "background_alpha": 0.02
@@ -52,7 +53,8 @@
       "confirm_window_seconds": 3.0,
       "max_lost_seconds": 2.0,
       "velocity_ema_alpha": 0.4,
-      "trajectory_points": 30
+      "trajectory_points": 30,
+      "center_distance_gate": 0.0
     },
     "evidence": {
       "pre_seconds": 5,
@@ -87,6 +89,7 @@
       "color_order": "rgb",
       "normalization": "scale_0_1",
       "layout": "nchw",
+      "resize_mode": "letterbox",
       "dtype": "float32",
       "license": "Apache-2.0",
       "source": "https://github.com/Peterande/D-FINE",

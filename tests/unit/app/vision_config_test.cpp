@@ -51,6 +51,7 @@ TEST(VisionConfigTest, ParsesExampleConfig) {
   EXPECT_DOUBLE_EQ(config.motion_gate.min_blob_area_ratio, 0.0015);
   EXPECT_DOUBLE_EQ(config.motion_gate.active_hold_seconds, 6.0);
   EXPECT_DOUBLE_EQ(config.motion_gate.heartbeat_seconds, 5.0);
+  EXPECT_DOUBLE_EQ(config.motion_gate.track_keepalive_seconds, 1.0);
   EXPECT_DOUBLE_EQ(config.motion_gate.lighting_change_ratio, 0.45);
   EXPECT_EQ(config.motion_gate.lighting_cooldown_ms, 1500);
   EXPECT_DOUBLE_EQ(config.motion_gate.background_alpha, 0.02);
@@ -64,6 +65,7 @@ TEST(VisionConfigTest, ParsesExampleConfig) {
   EXPECT_DOUBLE_EQ(config.tracker.max_lost_seconds, 2.0);
   EXPECT_DOUBLE_EQ(config.tracker.velocity_ema_alpha, 0.4);
   EXPECT_EQ(config.tracker.trajectory_points, 30);
+  EXPECT_FLOAT_EQ(config.tracker.center_distance_gate, 0.0F);
 
   ASSERT_EQ(config.zones.size(), 2U);
   EXPECT_EQ(config.zones[0].id, "loading_bay_2");
@@ -88,6 +90,7 @@ TEST(VisionConfigTest, ParsesExampleConfig) {
   EXPECT_EQ(model.color_order, sentinel::vision::ColorOrder::rgb);
   EXPECT_EQ(model.normalization, sentinel::vision::Normalization::scale_0_1);
   EXPECT_EQ(model.layout, sentinel::vision::TensorLayout::nchw);
+  EXPECT_EQ(model.resize_mode, sentinel::vision::ResizeMode::letterbox);
   EXPECT_EQ(model.adapter_settings.class_map.size(), 6U);
   EXPECT_EQ(model.adapter_settings.class_map.at(0), "person");
   EXPECT_EQ(model.adapter_settings.class_map.at(7), "truck");
@@ -106,8 +109,12 @@ TEST(VisionConfigTest, AppliesCameraOverridesAndModelRoot) {
   document["cameras"][0]["runtime_overrides"] = json{
       {"analysis_fps", 5},
       {"evidence_fps", 6},
-      {"motion_gate", json{{"enabled", false}}},
-      {"tracker", json{{"min_hits_to_confirm", 2}, {"max_lost_seconds", 1.5}}}};
+      {"motion_gate", json{{"enabled", false}, {"track_keepalive_seconds", 0.5}}},
+      {"tracker",
+       json{{"min_hits_to_confirm", 2},
+            {"max_lost_seconds", 1.5},
+            {"center_distance_gate", 0.08}}}};
+  document["models"]["dfine_nano_coco_v1"]["resize_mode"] = "stretch";
   const auto parsed =
       parse_vision_pipeline_config(document, std::filesystem::path("/models-root"));
   ASSERT_TRUE(parsed.ok()) << parsed.error().describe();
@@ -116,9 +123,12 @@ TEST(VisionConfigTest, AppliesCameraOverridesAndModelRoot) {
   EXPECT_DOUBLE_EQ(config.evidence_fps, 6.0);
   EXPECT_FALSE(config.motion_gate.enabled);
   EXPECT_DOUBLE_EQ(config.motion_gate.heartbeat_seconds, 5.0);  // section defaults remain
+  EXPECT_DOUBLE_EQ(config.motion_gate.track_keepalive_seconds, 0.5);
   EXPECT_EQ(config.tracker.min_hits_to_confirm, 2);
   EXPECT_DOUBLE_EQ(config.tracker.max_lost_seconds, 1.5);
   EXPECT_EQ(config.tracker.trajectory_points, 30);
+  EXPECT_FLOAT_EQ(config.tracker.center_distance_gate, 0.08F);
+  EXPECT_EQ(config.model.resize_mode, sentinel::vision::ResizeMode::stretch);
   EXPECT_EQ(config.model.model_path,
             std::filesystem::path("/models-root") / "models" / "dfine_nano.onnx");
 }

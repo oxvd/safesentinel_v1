@@ -313,7 +313,9 @@ bool RuleEngine::suppressed_by_scope(const RuleRuntime& runtime, const RuleSigna
       }
       for (const auto& [key, instance] : runtime.instances) {
         (void)key;
-        if (instance.state == InstanceState::active && instance.zone_id == signal.zone_id) {
+        if ((instance.state == InstanceState::active ||
+             instance.state == InstanceState::candidate) &&
+            instance.zone_id == signal.zone_id) {
           return true;
         }
       }
@@ -326,7 +328,8 @@ bool RuleEngine::suppressed_by_scope(const RuleRuntime& runtime, const RuleSigna
       }
       for (const auto& [key, instance] : runtime.instances) {
         (void)key;
-        if (instance.state == InstanceState::active) {
+        if (instance.state == InstanceState::active ||
+            instance.state == InstanceState::candidate) {
           return true;
         }
       }

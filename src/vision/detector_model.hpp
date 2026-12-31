@@ -32,6 +32,7 @@ struct ModelSpec {
   ColorOrder color_order = ColorOrder::rgb;
   Normalization normalization = Normalization::scale_0_1;
   TensorLayout layout = TensorLayout::nchw;
+  ResizeMode resize_mode = ResizeMode::letterbox;
   AdapterSettings adapter_settings;
   std::string target_sizes_input_name = "orig_target_sizes";
   float nms_iou_threshold = 0.45F;

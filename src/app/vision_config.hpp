@@ -30,6 +30,7 @@ struct VisionPipelineConfig {
   int stream_height = 720;
   std::vector<geom::Polygon> zone_polygons;
   std::vector<sentinel::track::ZoneDefinition> zones;
+  std::vector<std::string> zone_names;  // parallel to zones (display names)
   std::vector<sentinel::vision::PrivacyMaskDefinition> privacy_masks;
   sentinel::vision::ModelSpec model;
   sentinel::vision::DetectorModelOptions model_options;

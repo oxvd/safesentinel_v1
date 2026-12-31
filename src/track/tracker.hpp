@@ -34,6 +34,9 @@ struct TrackerOptions {
   float stationary_radius = 0.02F;            // anchor drift radius (normalized)
   float max_prediction_dt_seconds = 2.0F;
   int class_vote_memory = 20;
+  // Optional final association stage by normalized box-center distance; 0
+  // disables it. Useful at low analysis FPS when IoU drops between frames.
+  float center_distance_gate = 0.0F;
 };
 
 struct ZoneDefinition {
@@ -99,6 +102,7 @@ class Tracker {
 
   // Snapshot of all non-removed tracks in ascending id order.
   [[nodiscard]] std::vector<Track> tracks() const;
+  [[nodiscard]] bool has_live_tracks() const noexcept;
 
   void reset();
   [[nodiscard]] std::uint64_t total_confirmed() const noexcept { return total_confirmed_; }

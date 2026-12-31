@@ -207,8 +207,10 @@ sentinel::vision::ModelSpec build_model_spec(const std::string& requested, std::
     spec.input_size = {64, 64};
     spec.adapter_settings.class_map = {{0, "person"}, {2, "car"}};
   } else {
-    note = "dfine_nano_coco_v1";
-    spec.model_id = "dfine_nano_coco_v1";
+    const bool small =
+        path.filename().string().find("small") != std::string::npos;
+    note = small ? "dfine_small_coco_v1" : "dfine_nano_coco_v1";
+    spec.model_id = note;
     spec.family = sentinel::vision::ModelFamily::dfine;
     spec.input_size = {640, 640};
     spec.adapter_settings.class_map = {{0, "person"},   {1, "bicycle"}, {2, "car"},

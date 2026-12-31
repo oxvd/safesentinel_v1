@@ -231,18 +231,22 @@ void expect_no_temp_files(const std::filesystem::path& directory) {
 
 TEST(ClipEncoderTest, CandidateChainMatchesAdr002Order) {
   const auto candidates = clip_codec_candidates();
-  ASSERT_EQ(candidates.size(), 3U);
+  ASSERT_EQ(candidates.size(), 4U);
   EXPECT_EQ(candidates[0].encoder_name, "libopenh264");
   EXPECT_EQ(candidates[0].container, "mp4");
   EXPECT_EQ(candidates[0].extension, ".mp4");
-  EXPECT_EQ(candidates[1].encoder_name, "mpeg4");
+  EXPECT_EQ(candidates[1].encoder_name, "libx264");
   EXPECT_EQ(candidates[1].container, "mp4");
   EXPECT_EQ(candidates[1].extension, ".mp4");
-  EXPECT_EQ(candidates[2].encoder_name, "mjpeg");
-  EXPECT_EQ(candidates[2].container, "avi");
-  EXPECT_EQ(candidates[2].extension, ".avi");
+  EXPECT_EQ(candidates[2].encoder_name, "mpeg4");
+  EXPECT_EQ(candidates[2].container, "mp4");
+  EXPECT_EQ(candidates[2].extension, ".mp4");
+  EXPECT_EQ(candidates[3].encoder_name, "mjpeg");
+  EXPECT_EQ(candidates[3].container, "avi");
+  EXPECT_EQ(candidates[3].extension, ".avi");
 
   EXPECT_EQ(clip_codec_candidate(ClipCodec::openh264).encoder_name, "libopenh264");
+  EXPECT_EQ(clip_codec_candidate(ClipCodec::x264).encoder_name, "libx264");
   EXPECT_EQ(clip_codec_candidate(ClipCodec::mpeg4).encoder_name, "mpeg4");
   EXPECT_EQ(clip_codec_candidate(ClipCodec::mjpeg).encoder_name, "mjpeg");
 
@@ -342,6 +346,33 @@ TEST(ClipEncoderTest, OpenH264EncoderProducesPlayableH264Mp4) {
   EXPECT_EQ(clip.height, 120);
   EXPECT_GT(clip.extradata_size, 0);
   EXPECT_EQ(clip.pixel_format, static_cast<int>(AV_PIX_FMT_YUV420P));
+  EXPECT_EQ(clip.decoded_frames, 10);
+}
+
+TEST(ClipEncoderTest, LibX264EncoderProducesBrowserPlayableH264Mp4) {
+  if (!clip_encoder_available(ClipCodec::x264)) {
+    GTEST_SKIP() << "libx264 encoder unavailable in this FFmpeg build";
+  }
+  const TempDir dir("clip_x264");
+  FfmpegClipEncoder encoder(ClipCodec::x264);
+  EXPECT_EQ(encoder.codec_name(), "libx264");
+  ClipEncodeRequest request;
+  request.output_path = dir.path() / "event_x264.mp4";
+  request.frames = make_clip_frames(10);
+  request.fps = 5;
+
+  const auto encoded = encoder.encode(request);
+  ASSERT_TRUE(encoded) << encoded.error().describe();
+  ASSERT_TRUE(std::filesystem::exists(*encoded));
+  EXPECT_EQ(encoded->extension().string(), ".mp4");
+  expect_no_temp_files(dir.path());
+  expect_faststart_mp4(*encoded);
+  const DecodedClip clip = inspect_clip(*encoded);
+  ASSERT_TRUE(clip.opened) << clip.error;
+  EXPECT_EQ(clip.codec_id, AV_CODEC_ID_H264);
+  EXPECT_EQ(clip.width, 160);
+  EXPECT_EQ(clip.height, 120);
+  EXPECT_GT(clip.extradata_size, 0);
   EXPECT_EQ(clip.decoded_frames, 10);
 }
 

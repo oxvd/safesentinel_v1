@@ -403,7 +403,12 @@ set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
 set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(cpp_httplib)
 if(TARGET httplib::httplib)
-  set_target_properties(httplib::httplib PROPERTIES SYSTEM TRUE)
+  get_target_property(_sentinel_httplib_aliased httplib::httplib ALIASED_TARGET)
+  if(_sentinel_httplib_aliased)
+    set_target_properties(${_sentinel_httplib_aliased} PROPERTIES SYSTEM TRUE)
+  else()
+    set_target_properties(httplib::httplib PROPERTIES SYSTEM TRUE)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ namespace sentinel::vision {
 enum class ColorOrder { bgr, rgb };
 enum class Normalization { scale_0_1, imagenet };
 enum class TensorLayout { nchw, nhwc };
+enum class ResizeMode { letterbox, stretch };
 
 struct PreprocessSpec {
   int input_width = 640;
@@ -20,6 +21,7 @@ struct PreprocessSpec {
   ColorOrder color_order = ColorOrder::rgb;
   Normalization normalization = Normalization::scale_0_1;
   TensorLayout layout = TensorLayout::nchw;
+  ResizeMode resize_mode = ResizeMode::letterbox;
   std::uint8_t pad_value = 114;  // letterbox gray (Section 6.4)
 };
 

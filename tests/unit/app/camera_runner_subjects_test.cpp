@@ -50,6 +50,28 @@ TEST(CameraRunnerSubjectsTest, SerializesPlainSubjectMetadataForEvents) {
   EXPECT_TRUE(subject.at("inside").get<bool>());
 }
 
+TEST(CameraRunnerSubjectsTest, SkipsTentativeAndLostTracksInEventSubjects) {
+  Track confirmed;
+  confirmed.id = 1;
+  confirmed.state = TrackState::confirmed;
+  confirmed.class_name = "person";
+  Track tentative;
+  tentative.id = 2;
+  tentative.state = TrackState::tentative;
+  tentative.class_name = "person";
+  Track lost;
+  lost.id = 3;
+  lost.state = TrackState::lost;
+  lost.class_name = "person";
+
+  RuleEvent event;
+  event.track_ids = {1, 2, 3};
+  const nlohmann::json subjects =
+      nlohmann::json::parse(format_event_subjects_json({confirmed, tentative, lost}, event));
+  ASSERT_EQ(subjects.size(), 1U);
+  EXPECT_EQ(subjects[0].at("track_id"), 1);
+}
+
 TEST(CameraRunnerSubjectsTest, PairEventsIncludeBothTracksAndEmptyWhenNoIds) {
   Track person;
   person.id = 1;

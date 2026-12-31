@@ -233,6 +233,36 @@ TEST(DfineAdapterTest, UndoesLetterboxAndClampsBoxes) {
   EXPECT_NEAR(detections[1].y2, 60.0F / 4.0F / 90.0F, 1e-6F);
 }
 
+TEST(DfineAdapterTest, MapsStretchResizeWithAnisotropicScale) {
+  DfineAdapter adapter(basic_settings());
+  PreprocessMeta meta;
+  meta.source_width = 768;
+  meta.source_height = 432;
+  meta.input_width = 640;
+  meta.input_height = 640;
+  meta.scale = 640.0F / 768.0F;
+  meta.scale_x = 640.0F / 768.0F;
+  meta.scale_y = 640.0F / 432.0F;
+  meta.pad_x = 0.0F;
+  meta.pad_y = 0.0F;
+
+  std::vector<std::int64_t> labels{0};
+  // Model-input xyxy spans the full canonical 0.5-width/0.5-height region.
+  std::vector<float> boxes{64.0F, 64.0F, 320.0F, 384.0F};
+  std::vector<float> scores{0.9F};
+  std::vector<Ort::Value> outputs;
+  outputs.push_back(make_i64(labels, {1, 1}));
+  outputs.push_back(make_f32(boxes, {1, 1, 4}));
+  outputs.push_back(make_f32(scores, {1, 1}));
+
+  const std::vector<Detection> detections = adapter.decode(outputs, meta);
+  ASSERT_EQ(detections.size(), 1U);
+  EXPECT_NEAR(detections[0].x1, 0.1F, 1e-5F);
+  EXPECT_NEAR(detections[0].y1, 0.1F, 1e-5F);
+  EXPECT_NEAR(detections[0].x2, 0.5F, 1e-5F);
+  EXPECT_NEAR(detections[0].y2, 0.6F, 1e-5F);
+}
+
 TEST(DfineAdapterTest, RejectsMalformedOutputs) {
   DfineAdapter adapter(basic_settings());
   const PreprocessMeta meta = identity_meta(100, 100);

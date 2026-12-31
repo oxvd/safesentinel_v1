@@ -13,6 +13,7 @@ using sentinel::vision::LetterboxPreprocessor;
 using sentinel::vision::Normalization;
 using sentinel::vision::PreprocessMeta;
 using sentinel::vision::PreprocessSpec;
+using sentinel::vision::ResizeMode;
 using sentinel::vision::TensorLayout;
 
 namespace {
@@ -67,6 +68,27 @@ TEST(LetterboxPreprocessorTest, ComputesLetterboxMeta) {
   EXPECT_NEAR(meta.scale, 640.0F / 600.0F, 1e-6F);
   EXPECT_FLOAT_EQ(meta.pad_y, 0.0F);
   EXPECT_FLOAT_EQ(meta.pad_x, 160.0F);
+}
+
+TEST(LetterboxPreprocessorTest, StretchModeFillsSquareWithoutPadding) {
+  PreprocessSpec spec;
+  spec.input_width = 32;
+  spec.input_height = 32;
+  spec.resize_mode = ResizeMode::stretch;
+  LetterboxPreprocessor preprocessor(spec);
+  PreprocessMeta meta;
+  const float* tensor =
+      preprocessor.preprocess(solid_bgr(160, 90, {10, 20, 30}), meta);
+  EXPECT_EQ(meta.source_width, 160);
+  EXPECT_EQ(meta.source_height, 90);
+  EXPECT_FLOAT_EQ(meta.scale_x, 0.2F);
+  EXPECT_FLOAT_EQ(meta.scale_y, 32.0F / 90.0F);
+  EXPECT_FLOAT_EQ(meta.pad_x, 0.0F);
+  EXPECT_FLOAT_EQ(meta.pad_y, 0.0F);
+  // Every row is image content, including the former letterbox bars.
+  EXPECT_FLOAT_EQ(*index_nchw(tensor, 3, 32, 32, 0, 0, 0), 30.0F / 255.0F);
+  EXPECT_FLOAT_EQ(*index_nchw(tensor, 3, 32, 32, 1, 31, 31), 20.0F / 255.0F);
+  EXPECT_FLOAT_EQ(*index_nchw(tensor, 3, 32, 32, 2, 31, 31), 10.0F / 255.0F);
 }
 
 TEST(LetterboxPreprocessorTest, ConvertsBgrToRgbScale01Nchw) {

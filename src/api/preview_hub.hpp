@@ -1,5 +1,6 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -12,12 +13,21 @@
 #include <opencv2/core/mat.hpp>
 
 #include "track/tracker.hpp"
+#include "vision/privacy_mask.hpp"
 
 namespace sentinel::api {
 
 struct PreviewFrame {
   std::string jpeg;
   std::int64_t captured_wall_ms = 0;
+};
+
+struct LiveFrame {
+  std::string jpeg;
+  int width = 0;
+  int height = 0;
+  std::int64_t captured_wall_ms = 0;
+  std::uint64_t seq = 0;
 };
 
 // Bounded in-memory cache of the latest annotated preview JPEG per camera
@@ -30,18 +40,47 @@ class PreviewHub {
   void publish(std::string_view camera_id, std::string jpeg, std::int64_t captured_wall_ms);
   [[nodiscard]] std::optional<PreviewFrame> get(std::string_view camera_id);
   [[nodiscard]] bool wanted(std::string_view camera_id) const;
+
+  // Smooth live stream (MJPEG) + decoupled overlay metadata. A camera only
+  // encodes live frames while at least one viewer is subscribed
+  // (live_wanted == true). Frames are shared by all subscribers.
+  void publish_live(std::string_view camera_id, std::string jpeg, int width, int height,
+                    std::int64_t captured_wall_ms);
+  void add_live_viewer(std::string_view camera_id);
+  void remove_live_viewer(std::string_view camera_id);
+  [[nodiscard]] bool live_wanted(std::string_view camera_id) const;
+  [[nodiscard]] int live_viewers(std::string_view camera_id) const;
+  bool wait_live(std::string_view camera_id, std::uint64_t after_seq, int timeout_ms,
+                 LiveFrame& out);
+  [[nodiscard]] bool live_frame_after(std::string_view camera_id, std::uint64_t after_seq,
+                                      LiveFrame& out) const;
+  void publish_overlay(std::string_view camera_id, std::string overlay_json);
+  [[nodiscard]] std::optional<std::string> overlay(std::string_view camera_id) const;
+
   void remove_camera(std::string_view camera_id);
   void clear();
+  // Wakes blocked live-stream handlers and prevents new subscribers while the
+  // HTTP server is shutting down.
+  void shutdown();
 
  private:
   struct Entry {
     std::string jpeg;
     std::int64_t captured_wall_ms = 0;
     std::int64_t last_request_mono_ms = -1'000'000'000;
+    std::string live_jpeg;
+    int live_width = 0;
+    int live_height = 0;
+    std::int64_t live_wall_ms = 0;
+    std::uint64_t live_seq = 0;
+    int live_viewers = 0;
+    std::string overlay_json;
   };
 
   std::function<std::int64_t()> mono_ms_;
   mutable std::mutex mutex_;
+  mutable std::condition_variable live_cv_;
+  mutable bool stopping_ = false;
   std::map<std::string, Entry> entries_;
 };
 
@@ -52,5 +91,12 @@ std::string render_preview_jpeg(const cv::Mat& bgr, const std::vector<track::Tra
                                 const std::vector<track::ZoneDefinition>& zones,
                                 const std::string& camera_name, std::int64_t wall_ms,
                                 std::string_view site_timezone, int max_width = 960);
+
+// Renders a clean live video frame: applies evidence-stage privacy masks,
+// downscales to max_width when needed and JPEG-encodes (no burned overlays;
+// dashboard overlays are drawn from metadata). Returns empty on failure.
+std::string render_live_jpeg(const cv::Mat& bgr,
+                             const std::vector<vision::PrivacyMaskDefinition>& masks,
+                             int max_width = 960, int quality = 75);
 
 }  // namespace sentinel::api

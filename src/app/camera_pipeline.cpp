@@ -42,7 +42,8 @@ CameraPipeline::PreparedFrame CameraPipeline::prepare(const cv::Mat& bgr,
       needs_mask ? vision::privacy_masked_copy(bgr, config_->privacy_masks,
                                                vision::PrivacyMaskStage::analysis)
                  : bgr;
-  prepared.decision = gate_->evaluate(prepared.analysis, timeline_ms);
+  prepared.decision =
+      gate_->evaluate(prepared.analysis, timeline_ms, tracker_->has_live_tracks());
   ++stats_.frames_analyzed;
   if (prepared.decision.run_detector) {
     ++stats_.detector_runs;

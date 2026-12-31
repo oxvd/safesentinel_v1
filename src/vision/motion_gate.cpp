@@ -24,7 +24,8 @@ void validate_options(const MotionGateOptions& options) {
       !(options.min_blob_area_ratio >= 0.0 && options.min_blob_area_ratio <= 1.0)) {
     throw std::invalid_argument("MotionGate min ratios must be in [0, 1]");
   }
-  if (options.active_hold_seconds < 0.0 || options.heartbeat_seconds < 0.1) {
+  if (options.active_hold_seconds < 0.0 || options.heartbeat_seconds < 0.1 ||
+      options.track_keepalive_seconds < 0.1) {
     throw std::invalid_argument("MotionGate hold/heartbeat durations are out of range");
   }
   if (!(options.lighting_change_ratio >= 0.0 && options.lighting_change_ratio <= 1.0) ||
@@ -101,7 +102,8 @@ void MotionGate::initialize_state(const cv::Mat& gray, std::int64_t now_mono_ms)
   last_lighting_change_mono_ms_ = 0;
 }
 
-GateDecision MotionGate::evaluate(const cv::Mat& bgr, std::int64_t now_mono_ms) {
+GateDecision MotionGate::evaluate(const cv::Mat& bgr, std::int64_t now_mono_ms,
+                                  bool keep_tracks_alive) {
   if (bgr.empty() || bgr.type() != CV_8UC3) {
     throw std::invalid_argument("MotionGate requires a non-empty CV_8UC3 frame");
   }
@@ -131,7 +133,11 @@ GateDecision MotionGate::evaluate(const cv::Mat& bgr, std::int64_t now_mono_ms) 
 
   const int mask_area = cv::countNonZero(scope_mask_);
   const std::int64_t hold_ms = seconds_to_ms(options_.active_hold_seconds);
-  const std::int64_t heartbeat_ms = seconds_to_ms(options_.heartbeat_seconds);
+  const double effective_heartbeat_s =
+      keep_tracks_alive
+          ? std::min(options_.heartbeat_seconds, options_.track_keepalive_seconds)
+          : options_.heartbeat_seconds;
+  const std::int64_t heartbeat_ms = seconds_to_ms(effective_heartbeat_s);
   const auto heartbeat_due = [&] { return now_mono_ms - last_detect_mono_ms_ >= heartbeat_ms; };
 
   // 2. Global illumination shift: refresh the background and stay suppressed

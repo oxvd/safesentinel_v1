@@ -98,7 +98,7 @@ PrivacyMaskDefinition make_mask(float x1, float y1, float x2, float y2, bool ana
 
 }  // namespace
 
-TEST(OverlayTest, BoxesFromTracksSkipRemovedTracksAndLabelEveryTrack) {
+TEST(OverlayTest, BoxesFromTracksDefaultToConfirmedOnlyAndSupportDebugMode) {
   const std::vector<Track> tracks{
       make_track(1, TrackState::tentative, "person"),
       make_track(7, TrackState::confirmed, "car"),
@@ -107,17 +107,22 @@ TEST(OverlayTest, BoxesFromTracksSkipRemovedTracksAndLabelEveryTrack) {
   };
 
   const std::vector<OverlayBox> boxes = overlay_boxes_from_tracks(tracks);
-  ASSERT_EQ(boxes.size(), 3U);
-  EXPECT_EQ(boxes[0].label, "person #1");
-  EXPECT_FALSE(boxes[0].highlight);
+  ASSERT_EQ(boxes.size(), 1U);
+  EXPECT_EQ(boxes[0].label, "car #7");
+  EXPECT_TRUE(boxes[0].highlight);
   EXPECT_FLOAT_EQ(boxes[0].x1, 0.1F);
   EXPECT_FLOAT_EQ(boxes[0].y1, 0.2F);
   EXPECT_FLOAT_EQ(boxes[0].x2, 0.5F);
   EXPECT_FLOAT_EQ(boxes[0].y2, 0.8F);
-  EXPECT_EQ(boxes[1].label, "car #7");
-  EXPECT_TRUE(boxes[1].highlight);
-  EXPECT_EQ(boxes[2].label, "bicycle #3");
-  EXPECT_FALSE(boxes[2].highlight);
+
+  const std::vector<OverlayBox> debug = overlay_boxes_from_tracks(tracks, true);
+  ASSERT_EQ(debug.size(), 3U);
+  EXPECT_EQ(debug[0].label, "person #1");
+  EXPECT_FALSE(debug[0].highlight);
+  EXPECT_EQ(debug[1].label, "car #7");
+  EXPECT_TRUE(debug[1].highlight);
+  EXPECT_EQ(debug[2].label, "bicycle #3");
+  EXPECT_FALSE(debug[2].highlight);
 }
 
 TEST(OverlayTest, DrawsNormalAndHighlightedBoxEdges) {

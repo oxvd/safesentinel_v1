@@ -11,10 +11,12 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1390,6 +1392,178 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
                res.status = 200;
                res.set_header("Cache-Control", "no-store");
                res.set_content(frame->jpeg, "image/jpeg");
+             });
+
+  // Smooth live dashboard video stream (clean frames, MJPEG multipart) and
+  // decoupled overlay metadata updated at analysis_fps. Encoding only runs
+  // while at least one authenticated viewer is connected.
+  server.Get(R"(/api/cameras/([^/]+)/live\.mjpg)",
+             [&ctx](const httplib::Request& req, httplib::Response& res) {
+               if (!require_auth(req, res, ctx, Role::viewer, /*check_csrf=*/false)) {
+                 return;
+               }
+               const std::string camera_id = req.matches[1].str();
+               const json document =
+                   ctx.config != nullptr ? ctx.config->effective_document() : json::object();
+               if (find_camera_json(document, camera_id) == nullptr) {
+                 set_error(res, 404, "not_found", "camera not found");
+                 return;
+               }
+               if (ctx.previews == nullptr) {
+                 set_error(res, 503, "service_unavailable", "live stream is not available");
+                 return;
+               }
+               PreviewHub* hub = ctx.previews;
+               hub->add_live_viewer(camera_id);
+               auto last_seq = std::make_shared<std::uint64_t>(0);
+               res.status = 200;
+               res.set_header("Cache-Control", "no-store");
+               res.set_header("Pragma", "no-cache");
+               res.set_header("X-Accel-Buffering", "no");
+               res.set_chunked_content_provider(
+                   "multipart/x-mixed-replace; boundary=ssframe",
+                   [hub, camera_id, last_seq](std::size_t, httplib::DataSink& sink) {
+                     LiveFrame frame;
+                     if (!hub->wait_live(camera_id, *last_seq, 500, frame)) {
+                       return hub->live_viewers(camera_id) > 0;
+                     }
+                     *last_seq = frame.seq;
+                     const std::string header =
+                         "--ssframe\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                         std::to_string(frame.jpeg.size()) + "\r\n\r\n";
+                     if (!sink.write(header.data(), header.size())) {
+                       return false;
+                     }
+                     if (!sink.write(frame.jpeg.data(), frame.jpeg.size())) {
+                       return false;
+                     }
+                     return sink.write("\r\n", 2);
+                   },
+                   [hub, camera_id](bool) { hub->remove_live_viewer(camera_id); });
+             });
+
+  // One HTTP connection multiplexes live frames for every camera on the
+  // dashboard page (avoids the browser's ~6 HTTP/1.1 connections per origin
+  // limit when a site has more cameras).
+  server.Get("/api/live/stream.mjpg", [&ctx](const httplib::Request& req,
+                                             httplib::Response& res) {
+    if (!require_auth(req, res, ctx, Role::viewer, /*check_csrf=*/false)) {
+      return;
+    }
+    if (ctx.previews == nullptr) {
+      set_error(res, 503, "service_unavailable", "live stream is not available");
+      return;
+    }
+    const json document =
+        ctx.config != nullptr ? ctx.config->effective_document() : json::object();
+    const std::string requested = req.get_param_value("cameras");
+    std::vector<std::string> camera_ids;
+    std::size_t start = 0;
+    while (start <= requested.size()) {
+      const std::size_t comma = requested.find(',', start);
+      const std::size_t end = comma == std::string::npos ? requested.size() : comma;
+      const std::string id = requested.substr(start, end - start);
+      if (!id.empty() && find_camera_json(document, id) == nullptr) {
+        set_error(res, 404, "not_found", "camera not found: " + id);
+        return;
+      }
+      if (!id.empty() &&
+          std::find(camera_ids.begin(), camera_ids.end(), id) == camera_ids.end()) {
+        camera_ids.push_back(id);
+      }
+      if (comma == std::string::npos) {
+        break;
+      }
+      start = comma + 1;
+    }
+    if (camera_ids.empty()) {
+      set_error(res, 422, "validation_error", "cameras query parameter is required");
+      return;
+    }
+    if (camera_ids.size() > 32U) {
+      set_error(res, 422, "validation_error", "too many cameras requested");
+      return;
+    }
+    PreviewHub* hub = ctx.previews;
+    for (const std::string& id : camera_ids) {
+      hub->add_live_viewer(id);
+    }
+    auto last_seq = std::make_shared<std::map<std::string, std::uint64_t>>();
+    for (const std::string& id : camera_ids) {
+      (*last_seq)[id] = 0;
+    }
+    res.status = 200;
+    res.set_header("Cache-Control", "no-store");
+    res.set_header("Pragma", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_chunked_content_provider(
+        "multipart/x-mixed-replace; boundary=ssframe",
+        [hub, camera_ids, last_seq](std::size_t, httplib::DataSink& sink) {
+          bool wrote = false;
+          for (const std::string& camera_id : camera_ids) {
+            LiveFrame frame;
+            std::uint64_t& last = (*last_seq)[camera_id];
+            if (!hub->live_frame_after(camera_id, last, frame)) {
+              continue;
+            }
+            last = frame.seq;
+            const std::string header =
+                "--ssframe\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                std::to_string(frame.jpeg.size()) +
+                "\r\nX-Camera-Id: " + camera_id +
+                "\r\nX-Frame-Seq: " + std::to_string(frame.seq) + "\r\n\r\n";
+            if (!sink.write(header.data(), header.size()) ||
+                !sink.write(frame.jpeg.data(), frame.jpeg.size()) ||
+                !sink.write("\r\n", 2)) {
+              return false;
+            }
+            wrote = true;
+          }
+          if (!wrote) {
+            if (hub->live_viewers(camera_ids.front()) == 0) {
+              return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          return true;
+        },
+        [hub, camera_ids](bool) {
+          for (const std::string& id : camera_ids) {
+            hub->remove_live_viewer(id);
+          }
+        });
+  });
+
+  server.Get(R"(/api/cameras/([^/]+)/live/overlay)",
+             [&ctx](const httplib::Request& req, httplib::Response& res) {
+               if (!require_auth(req, res, ctx, Role::viewer, /*check_csrf=*/false)) {
+                 return;
+               }
+               const std::string camera_id = req.matches[1].str();
+               const json document =
+                   ctx.config != nullptr ? ctx.config->effective_document() : json::object();
+               if (find_camera_json(document, camera_id) == nullptr) {
+                 set_error(res, 404, "not_found", "camera not found");
+                 return;
+               }
+               if (ctx.previews == nullptr) {
+                 set_error(res, 503, "service_unavailable", "live overlay is not available");
+                 return;
+               }
+               res.set_header("Cache-Control", "no-store");
+               const std::optional<std::string> overlay = ctx.previews->overlay(camera_id);
+               if (overlay.has_value()) {
+                 res.status = 200;
+                 res.set_content(*overlay, kJsonContentType);
+                 return;
+               }
+               res.status = 200;
+               res.set_content(
+                   json{{"camera_id", camera_id},
+                        {"boxes", json::array()},
+                        {"zones", json::array()}}
+                       .dump(),
+                   kJsonContentType);
              });
 
   server.Get("/api/cameras/:id/health",

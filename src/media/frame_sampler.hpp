@@ -24,7 +24,7 @@ class FrameSampler {
  private:
   struct Track {
     double interval_ms = 0.0;
-    double accumulator_ms = 0.0;
+    double next_due_ms = 0.0;
     std::int64_t last_ts_ms = 0;
     bool has_last = false;
   };

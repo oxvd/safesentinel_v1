@@ -39,10 +39,10 @@ FrameSampler::FrameSampler(double analysis_fps, double evidence_fps)
 }
 
 void FrameSampler::reset() {
-  analysis_.accumulator_ms = 0.0;
+  analysis_.next_due_ms = 0.0;
   analysis_.last_ts_ms = 0;
   analysis_.has_last = false;
-  evidence_.accumulator_ms = 0.0;
+  evidence_.next_due_ms = 0.0;
   evidence_.last_ts_ms = 0;
   evidence_.has_last = false;
 }
@@ -54,7 +54,7 @@ bool FrameSampler::advance(Track& track, std::int64_t ts_ms) {
   if (!track.has_last) {
     track.has_last = true;
     track.last_ts_ms = ts_ms;
-    track.accumulator_ms = 0.0;
+    track.next_due_ms = static_cast<double>(ts_ms) + track.interval_ms;
     return true;
   }
 
@@ -62,17 +62,24 @@ bool FrameSampler::advance(Track& track, std::int64_t ts_ms) {
   track.last_ts_ms = ts_ms;
   const double dt = static_cast<double>(ts_ms - last);
   if (dt < 0.0 || dt > kMaxSamplingGapMs) {
-    track.accumulator_ms = 0.0;
+    track.next_due_ms = static_cast<double>(ts_ms) + track.interval_ms;
     return dt > kMaxSamplingGapMs;
   }
 
-  track.accumulator_ms += dt;
-  if (track.accumulator_ms + 1e-9 < track.interval_ms) {
+  // Schedule against absolute due times rather than accumulating rounded
+  // millisecond deltas. A small tolerance absorbs PTS rounding (e.g. a 12 FPS
+  // file alternates 83/84 ms) so source_fps == target_fps selects every frame
+  // instead of dropping a third of frames.
+  constexpr double kTimestampToleranceMs = 0.5;
+  const double due_limit = static_cast<double>(ts_ms) + kTimestampToleranceMs;
+  if (due_limit < track.next_due_ms) {
     return false;
   }
-  track.accumulator_ms = std::fmod(track.accumulator_ms, track.interval_ms);
-  if (track.accumulator_ms >= track.interval_ms) {
-    track.accumulator_ms = 0.0;
+  const double behind = (due_limit - track.next_due_ms) / track.interval_ms;
+  const std::int64_t steps = static_cast<std::int64_t>(std::floor(behind)) + 1;
+  track.next_due_ms += static_cast<double>(steps) * track.interval_ms;
+  if (track.next_due_ms <= due_limit) {
+    track.next_due_ms = due_limit + track.interval_ms;
   }
   return true;
 }

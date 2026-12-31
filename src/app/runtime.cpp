@@ -255,6 +255,9 @@ struct Runtime::Impl {
   }
 
   void release_runtime_resources() {
+    if (preview_hub) {
+      preview_hub->shutdown();
+    }
     if (api_server) {
       api_server->stop();
       api_server.reset();

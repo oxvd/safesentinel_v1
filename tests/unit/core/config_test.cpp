@@ -358,7 +358,7 @@ TEST(ConfigTest, SchemaValidatesRuntimeRanges) {
   const std::vector<std::pair<std::string, std::string>> rejections = {
       {R"({"runtime":{"analysis_fps":0}})", "/runtime/analysis_fps"},
       {R"({"runtime":{"analysis_fps":7}})", "/runtime/analysis_fps"},
-      {R"({"runtime":{"evidence_fps":11}})", "/runtime/evidence_fps"},
+      {R"({"runtime":{"evidence_fps":31}})", "/runtime/evidence_fps"},
       {R"({"runtime":{"evidence_fps":0.5}})", "/runtime/evidence_fps"},
       {R"({"runtime":{"motion_gate":{"background_alpha":1}}})", "/runtime/motion_gate/background_alpha"},
       {R"({"runtime":{"motion_gate":{"background_alpha":0}}})", "/runtime/motion_gate/background_alpha"},

@@ -13,22 +13,26 @@ namespace {
 // boxes (Section 8.2).
 bool map_model_box(const PreprocessMeta& meta, float px1, float py1, float px2, float py2,
                    Detection& out) {
-  if (!(meta.scale > 0.0F) || meta.source_width <= 0 || meta.source_height <= 0 ||
-      meta.input_width <= 0 || meta.input_height <= 0) {
+  const double scale_x =
+      meta.scale_x > 0.0F ? static_cast<double>(meta.scale_x) : static_cast<double>(meta.scale);
+  const double scale_y =
+      meta.scale_y > 0.0F ? static_cast<double>(meta.scale_y) : static_cast<double>(meta.scale);
+  if (!(scale_x > 0.0) || !(scale_y > 0.0) || meta.source_width <= 0 ||
+      meta.source_height <= 0 || meta.input_width <= 0 || meta.input_height <= 0) {
     return false;
   }
   if (!std::isfinite(px1) || !std::isfinite(py1) || !std::isfinite(px2) || !std::isfinite(py2)) {
     return false;
   }
-  const auto norm_x = [&meta](float px) {
+  const auto norm_x = [&meta, scale_x](float px) {
     const double value =
-        (static_cast<double>(px) - static_cast<double>(meta.pad_x)) / static_cast<double>(meta.scale) /
+        (static_cast<double>(px) - static_cast<double>(meta.pad_x)) / scale_x /
         static_cast<double>(meta.source_width);
     return static_cast<float>(std::clamp(value, 0.0, 1.0));
   };
-  const auto norm_y = [&meta](float py) {
+  const auto norm_y = [&meta, scale_y](float py) {
     const double value =
-        (static_cast<double>(py) - static_cast<double>(meta.pad_y)) / static_cast<double>(meta.scale) /
+        (static_cast<double>(py) - static_cast<double>(meta.pad_y)) / scale_y /
         static_cast<double>(meta.source_height);
     return static_cast<float>(std::clamp(value, 0.0, 1.0));
   };

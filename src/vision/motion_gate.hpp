@@ -20,6 +20,9 @@ struct MotionGateOptions {
   double min_blob_area_ratio = 0.0015;
   double active_hold_seconds = 6.0;
   double heartbeat_seconds = 5.0;
+  // Short keep-alive cadence while the tracker has live tracks, so a
+  // stationary object is not expired between global heartbeats.
+  double track_keepalive_seconds = 1.0;
   double lighting_change_ratio = 0.45;
   int lighting_cooldown_ms = 1500;
   double background_alpha = 0.02;
@@ -55,8 +58,11 @@ class MotionGate {
   explicit MotionGate(MotionGateOptions options = {}, std::vector<geom::Polygon> zones = {});
 
   // `bgr` must be a CV_8UC3 analysis frame; `now_mono_ms` is a monotonic
-  // timestamp. Frames are expected at the analysis cadence.
-  GateDecision evaluate(const cv::Mat& bgr, std::int64_t now_mono_ms);
+  // timestamp. Frames are expected at the analysis cadence. When
+  // `keep_tracks_alive` is true the heartbeat uses
+  // `min(heartbeat_seconds, track_keepalive_seconds)`.
+  GateDecision evaluate(const cv::Mat& bgr, std::int64_t now_mono_ms,
+                        bool keep_tracks_alive = false);
 
   void reset();
   [[nodiscard]] std::uint64_t lighting_events() const noexcept { return lighting_events_; }

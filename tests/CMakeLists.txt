@@ -111,6 +111,10 @@ sentinel_add_unit_test(api_zip_archive_test
   SOURCES unit/api/zip_archive_test.cpp
   LIBRARIES sentinel::api
 )
+sentinel_add_unit_test(api_preview_hub_test
+  SOURCES unit/api/preview_hub_test.cpp
+  LIBRARIES sentinel::api
+)
 sentinel_add_unit_test(app_cli_web_options_test
   SOURCES unit/app/cli_web_options_test.cpp
   LIBRARIES sentinel::app

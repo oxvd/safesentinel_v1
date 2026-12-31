@@ -221,6 +221,39 @@ TEST(RuleEngineTest, ZoneScopeCooldownAllowsOneEventPerZoneAtATime) {
   EXPECT_EQ(events[0].event_id, "evt_test_2");
 }
 
+TEST(RuleEngineTest, ZoneScopeCandidateClaimPreventsSimultaneousDuplicateEvent) {
+  RuleDefinition rule = presence_rule();
+  rule.persistence = {2, 2.0, 1.5};
+  rule.cooldown = {10.0, CooldownScope::zone};
+  auto engine = build_engine({rule}, {make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)});
+  const Track first = zone_track(1);
+  const Track second = zone_track(2);
+
+  // Two subjects enter together. Both signals are seen from t=0, but only one
+  // candidate may claim the zone; otherwise both confirm on the same frame.
+  EXPECT_TRUE(feed(*engine, 0, {first, second}).empty());
+  ASSERT_EQ(engine->instance_count(), 1U);
+  auto events = feed(*engine, 500, {first, second});
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(events[0].kind, RuleEventKind::confirmed);
+  EXPECT_EQ(events[0].track_ids, (std::vector<std::uint64_t>{1}));
+
+  // The suppressed subject never produces a second concurrent event.
+  for (std::int64_t t = 1000; t <= 3000; t += 500) {
+    events = feed(*engine, t, {first, second});
+    for (const auto& event : events) {
+      EXPECT_NE(event.kind, RuleEventKind::confirmed);
+    }
+  }
+  // Release closes the first visit at last_match(3000) + 1500 ms; the second
+  // subject is still suppressed by the zone cooldown that close starts.
+  events = feed(*engine, 4500, {second});
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(events[0].kind, RuleEventKind::closed);
+  EXPECT_EQ(events[0].track_ids, (std::vector<std::uint64_t>{1}));
+  EXPECT_TRUE(feed(*engine, 5000, {second}).empty());
+}
+
 TEST(RuleEngineTest, RuleScopeCooldownAllowsOneEventPerRuleAtATime) {
   RuleDefinition rule = presence_rule();
   rule.zones = {"bay", "gate"};

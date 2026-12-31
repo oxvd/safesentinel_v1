@@ -60,6 +60,9 @@ void validate_options(const TrackerOptions& options) {
       !(options.max_prediction_dt_seconds > 0.0F)) {
     throw std::invalid_argument("Tracker stationary/prediction options are out of range");
   }
+  if (options.center_distance_gate < 0.0F || options.center_distance_gate > 1.0F) {
+    throw std::invalid_argument("Tracker center_distance_gate must be in [0, 1]");
+  }
 }
 
 }  // namespace
@@ -400,6 +403,59 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
     detection_matched[detection_index] = 1;
   }
 
+  // 4b. Optional center-distance fallback: recover fast/low-FPS motion where
+  //     boxes no longer overlap but the predicted center is still close and
+  //     the class matches.
+  if (options_.center_distance_gate > 0.0F) {
+    std::vector<std::size_t> remaining_tracks;
+    for (std::size_t i = 0; i < existing_tracks; ++i) {
+      if (track_matched[i] == 0) {
+        remaining_tracks.push_back(i);
+      }
+    }
+    std::vector<std::size_t> remaining_high;
+    for (const std::size_t index : high_score) {
+      if (detection_matched[index] == 0) {
+        remaining_high.push_back(index);
+      }
+    }
+    if (!remaining_tracks.empty() && !remaining_high.empty()) {
+      const float gate = options_.center_distance_gate;
+      std::vector<std::vector<double>> weights(
+          remaining_high.size(), std::vector<double>(remaining_tracks.size(), -1.0));
+      for (std::size_t i = 0; i < remaining_high.size(); ++i) {
+        const vision::Detection& detection = detections[remaining_high[i]];
+        const float det_cx = (detection.x1 + detection.x2) * 0.5F;
+        const float det_cy = (detection.y1 + detection.y2) * 0.5F;
+        for (std::size_t j = 0; j < remaining_tracks.size(); ++j) {
+          const InternalTrack& track = tracks_[remaining_tracks[j]];
+          if (track.class_id != detection.class_id) {
+            continue;
+          }
+          const Box track_box = box_from_state(track.filter.state());
+          const float dx = det_cx - track_box.center_x();
+          const float dy = det_cy - track_box.center_y();
+          const float distance = std::hypot(dx, dy);
+          if (distance <= gate) {
+            weights[i][j] = 1.0 - static_cast<double>(distance / gate);
+          }
+        }
+      }
+      const std::vector<int> assignment = maximize_assignment(weights);
+      for (std::size_t i = 0; i < remaining_high.size(); ++i) {
+        const int column = assignment[i];
+        if (column < 0 || weights[i][static_cast<std::size_t>(column)] < 0.0) {
+          continue;
+        }
+        const auto track_index = remaining_tracks[static_cast<std::size_t>(column)];
+        const auto detection_index = remaining_high[i];
+        apply_detection(tracks_[track_index], detections[detection_index], now_mono_ms);
+        track_matched[track_index] = 1;
+        detection_matched[detection_index] = 1;
+      }
+    }
+  }
+
   // 5. New tentative tracks from unmatched high-score detections.
   for (const std::size_t index : high_score) {
     if (detection_matched[index] != 0) {
@@ -439,6 +495,16 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
     update_stationary(track, anchor_x, anchor_y, now_mono_ms);
     update_zone_dwell(track, anchor_x, anchor_y, now_mono_ms);
   }
+}
+
+bool Tracker::has_live_tracks() const noexcept {
+  for (const InternalTrack& track : tracks_) {
+    if (track.state == TrackState::tentative || track.state == TrackState::confirmed ||
+        track.state == TrackState::lost) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::vector<Track> Tracker::tracks() const {

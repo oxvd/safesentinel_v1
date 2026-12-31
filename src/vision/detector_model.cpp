@@ -39,6 +39,7 @@ PreprocessSpec make_preprocess_spec(const ModelSpec& spec) {
   preprocess.color_order = spec.color_order;
   preprocess.normalization = spec.normalization;
   preprocess.layout = spec.layout;
+  preprocess.resize_mode = spec.resize_mode;
   return preprocess;
 }
 

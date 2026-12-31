@@ -38,8 +38,10 @@ void render_overlay(cv::Mat& bgr, const std::vector<OverlayBox>& boxes,
                     const OverlayOptions& options);
 
 // Builds overlay boxes from a tracker snapshot (label: "<class> #<id>").
+// Confirmed tracks only by default so tentative/lost fragments are not drawn
+// as operator-facing detections; pass include_unconfirmed=true for debug views.
 std::vector<OverlayBox> overlay_boxes_from_tracks(
-    const std::vector<sentinel::track::Track>& tracks);
+    const std::vector<sentinel::track::Track>& tracks, bool include_unconfirmed = false);
 
 // Evidence-stage evidence image: applies evidence privacy masks (opaque black)
 // and overlays onto a copy of `source_bgr`.

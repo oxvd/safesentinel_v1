@@ -9,8 +9,14 @@ config history.
 - `runtime.analysis_fps` (default 3, max 6) drives motion gate, inference,
   tracking and rules. Lower it to 2 for 8+ cameras on a low-power N100 if
   inference queue depth grows or CPU stays above ~70%.
-- `runtime.evidence_fps` (default 5, max 10) controls ring-buffer frames used
-  for evidence clips; lowering it reduces JPEG encode and disk load.
+- `runtime.evidence_fps` (default 5, max 30; match the camera's native FPS for
+  smooth clips) controls ring-buffer frames used for evidence clips; lowering
+  it reduces JPEG encode and disk load. The demo uses 12 FPS (native 12 FPS
+  source) for smooth 12 FPS H.264 clips; ring RAM is ~1.9 MB at 768x432.
+- Live dashboard video is clean MJPEG at up to 20 FPS only while a dashboard
+  viewer is connected; detection/overlay boxes still update at `analysis_fps`.
+  The browser receives all cameras on one multiplexed connection
+  (`/api/live/stream.mjpg`) and draws boxes/zones from `/api/cameras/:id/live/overlay`.
 - Keep `motion_gate.enabled: true` and scope it to active zones. The gate
   suppresses static scenes and lighting changes; heartbeat detection keeps
   idle scenes covered.

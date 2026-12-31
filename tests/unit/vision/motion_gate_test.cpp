@@ -70,6 +70,31 @@ TEST(MotionGateTest, WarmStartThenIdleUntilHeartbeat) {
   EXPECT_FALSE(gate.evaluate(dark, 1100).run_detector);
 }
 
+TEST(MotionGateTest, KeepTracksAliveUsesShortHeartbeatWithoutGlobalCost) {
+  MotionGateOptions options = fast_options();
+  options.heartbeat_seconds = 5.0;
+  options.track_keepalive_seconds = 0.5;
+  MotionGate gate(options);
+  const cv::Mat dark = flat(40);
+  ASSERT_EQ(gate.evaluate(dark, 0).reason, GateReason::warm_start);
+
+  // Idle with no live tracks: 1 s is not yet a heartbeat.
+  EXPECT_FALSE(gate.evaluate(dark, 1000, false).run_detector);
+  // Live tracks switch to the short keep-alive cadence.
+  const GateDecision keepalive = gate.evaluate(dark, 1000, true);
+  EXPECT_TRUE(keepalive.run_detector);
+  EXPECT_EQ(keepalive.reason, GateReason::heartbeat);
+  // The keep-alive timestamp refreshes the shared last-detect clock.
+  EXPECT_FALSE(gate.evaluate(dark, 1200, true).run_detector);
+  EXPECT_TRUE(gate.evaluate(dark, 1600, true).run_detector);
+}
+
+TEST(MotionGateTest, ValidatesKeepaliveOption) {
+  MotionGateOptions bad = fast_options();
+  bad.track_keepalive_seconds = 0.0;
+  EXPECT_THROW(MotionGate{bad}, std::invalid_argument);
+}
+
 TEST(MotionGateTest, MotionTriggersAndKeepsTriggeringForStationaryObject) {
   MotionGate gate(fast_options());
   gate.evaluate(flat(40), 0);

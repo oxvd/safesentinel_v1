@@ -15,6 +15,7 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
@@ -31,8 +32,9 @@ namespace {
 using core::ErrorCode;
 using core::Status;
 
-constexpr std::array<ClipCodecCandidate, 3> kCandidates{{
+constexpr std::array<ClipCodecCandidate, 4> kCandidates{{
     {ClipCodec::openh264, "libopenh264", "mp4", ".mp4", 0},
+    {ClipCodec::x264, "libx264", "mp4", ".mp4", 0},
     {ClipCodec::mpeg4, "mpeg4", "mp4", ".mp4", 3},
     {ClipCodec::mjpeg, "mjpeg", "avi", ".avi", 2},
 }};
@@ -101,7 +103,11 @@ void configure_encoder(AVCodecContext* context, const ClipCodecCandidate& candid
   if (global_header) {
     context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   }
-  if (candidate.codec == ClipCodec::openh264) {
+  if (candidate.codec == ClipCodec::x264) {
+    (void)av_opt_set(context->priv_data, "preset", "veryfast", 0);
+    (void)av_opt_set(context->priv_data, "tune", "zerolatency", 0);
+  }
+  if (candidate.codec == ClipCodec::openh264 || candidate.codec == ClipCodec::x264) {
     const std::int64_t pixel_rate = static_cast<std::int64_t>(width) * height * fps;
     context->bit_rate = std::clamp<std::int64_t>(pixel_rate / 8, 400000, 4000000);
   } else {
@@ -315,10 +321,12 @@ const ClipCodecCandidate& clip_codec_candidate(ClipCodec codec) noexcept {
   switch (codec) {
     case ClipCodec::openh264:
       return kCandidates[0];
-    case ClipCodec::mpeg4:
+    case ClipCodec::x264:
       return kCandidates[1];
-    case ClipCodec::mjpeg:
+    case ClipCodec::mpeg4:
       return kCandidates[2];
+    case ClipCodec::mjpeg:
+      return kCandidates[3];
   }
   return kCandidates[2];
 }
@@ -344,7 +352,9 @@ bool clip_encoder_available(ClipCodec codec) {
   return avcodec_open2(context.get(), encoder, nullptr) == 0;
 }
 
-FfmpegClipEncoder::FfmpegClipEncoder(ClipCodec codec) : codec_(codec) {}
+FfmpegClipEncoder::FfmpegClipEncoder(ClipCodec codec) : codec_(codec) {
+  av_log_set_level(AV_LOG_ERROR);
+}
 
 std::string_view FfmpegClipEncoder::codec_name() const noexcept {
   return clip_codec_candidate(codec_).encoder_name;

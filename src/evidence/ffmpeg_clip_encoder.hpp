@@ -13,7 +13,9 @@
 namespace sentinel::evidence {
 
 // Codec preference from ADR-002 (LGPL-only default build, no GPL codecs).
-enum class ClipCodec { openh264, mpeg4, mjpeg };
+// libx264 is an optional browser-compatible H.264 fallback when the linked
+// FFmpeg lacks libopenh264; deployments must review H.264/GPL licensing.
+enum class ClipCodec { openh264, x264, mpeg4, mjpeg };
 
 struct ClipCodecCandidate {
   ClipCodec codec;
@@ -23,7 +25,8 @@ struct ClipCodecCandidate {
   int qscale = 0;                 // AV_CODEC_FLAG_QSCALE quality (non-H.264)
 };
 
-// Fixed priority order: libopenh264 (MP4) -> mpeg4 (MP4) -> mjpeg (AVI).
+// Fixed priority order: libopenh264 (MP4) -> libx264 (MP4) -> mpeg4 (MP4) ->
+// mjpeg (AVI).
 std::span<const ClipCodecCandidate> clip_codec_candidates() noexcept;
 
 const ClipCodecCandidate& clip_codec_candidate(ClipCodec codec) noexcept;

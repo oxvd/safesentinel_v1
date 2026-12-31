@@ -195,6 +195,8 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
       double_or(gate, "active_hold_seconds", config.motion_gate.active_hold_seconds);
   config.motion_gate.heartbeat_seconds =
       double_or(gate, "heartbeat_seconds", config.motion_gate.heartbeat_seconds);
+  config.motion_gate.track_keepalive_seconds =
+      double_or(gate, "track_keepalive_seconds", config.motion_gate.track_keepalive_seconds);
   config.motion_gate.lighting_change_ratio =
       double_or(gate, "lighting_change_ratio", config.motion_gate.lighting_change_ratio);
   config.motion_gate.lighting_cooldown_ms =
@@ -230,6 +232,8 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
       double_or(tracker, "velocity_ema_alpha", config.tracker.velocity_ema_alpha);
   config.tracker.trajectory_points =
       int_or(tracker, "trajectory_points", config.tracker.trajectory_points);
+  config.tracker.center_distance_gate =
+      number_or(tracker, "center_distance_gate", config.tracker.center_distance_gate);
 
   // Zones and privacy masks.
   if (const auto zones_it = camera->find("zones"); zones_it != camera->end() && zones_it->is_array()) {
@@ -242,8 +246,10 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
         continue;
       }
       const std::string zone_id = zone.at("id").get<std::string>();
+      const std::string zone_name = string_or(zone, "name", zone_id);
       config.zone_polygons.push_back(polygon);
       config.zones.push_back(sentinel::track::ZoneDefinition{zone_id, std::move(polygon)});
+      config.zone_names.push_back(zone_name);
     }
   }
   if (const auto masks_it = camera->find("privacy_masks");
@@ -298,6 +304,9 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
                            : vision::Normalization::scale_0_1;
   spec.layout = string_or(entry, "layout", "nchw") == "nhwc" ? vision::TensorLayout::nhwc
                                                              : vision::TensorLayout::nchw;
+  spec.resize_mode = string_or(entry, "resize_mode", "letterbox") == "stretch"
+                         ? vision::ResizeMode::stretch
+                         : vision::ResizeMode::letterbox;
   if (string_or(entry, "dtype", "float32") != "float32") {
     return Error{ErrorCode::invalid_argument,
                  "only float32 models are supported (model '" + model_id + "')",

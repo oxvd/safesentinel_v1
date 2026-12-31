@@ -90,11 +90,14 @@ void render_overlay(cv::Mat& bgr, const std::vector<OverlayBox>& boxes,
 }
 
 std::vector<OverlayBox> overlay_boxes_from_tracks(
-    const std::vector<sentinel::track::Track>& tracks) {
+    const std::vector<sentinel::track::Track>& tracks, bool include_unconfirmed) {
   std::vector<OverlayBox> boxes;
   boxes.reserve(tracks.size());
   for (const sentinel::track::Track& track : tracks) {
     if (track.state == sentinel::track::TrackState::removed) {
+      continue;
+    }
+    if (!include_unconfirmed && track.state != sentinel::track::TrackState::confirmed) {
       continue;
     }
     OverlayBox box;

@@ -86,8 +86,9 @@ body[data-live-page] { background: #09090b; }
 .live-camera-state.streaming { color: #6ee7b7; border-color: rgba(62, 207, 142, 0.32); background: rgba(62, 207, 142, 0.09); }
 .live-camera-state.offline { color: #fca5a5; border-color: rgba(248, 113, 113, 0.34); background: rgba(248, 113, 113, 0.09); }
 .live-camera-view { position: relative; background: #050607; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; overflow: hidden; border-top: 1px solid #1c1c20; border-bottom: 1px solid #1c1c20; }
-.live-camera-view img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.live-camera-placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #71717a; font-size: 12px; padding: 12px; text-align: center; background: #0b0b0d; }
+.live-camera-view img.live-video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.live-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+.live-camera-placeholder { position: absolute; inset: 0; z-index: 3; display: flex; align-items: center; justify-content: center; color: #71717a; font-size: 12px; padding: 12px; text-align: center; background: #0b0b0d; }
 .live-camera-zones { padding: 9px 13px 11px; display: flex; flex-wrap: wrap; gap: 6px; }
 .live-camera-zones:empty { display: none; }
 .live-zone-chip { font-size: 10.5px; color: #86efac; background: rgba(62, 207, 142, 0.08); border: 1px solid rgba(62, 207, 142, 0.22); border-radius: 99px; padding: 2px 8px; }
