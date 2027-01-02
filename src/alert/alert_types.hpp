@@ -45,6 +45,10 @@ class IHttpClient {
   IHttpClient& operator=(const IHttpClient&) = delete;
 
   virtual HttpResponse send(const HttpRequest& request) = 0;
+  // Requests cancellation of an in-flight send (called from
+  // AlertDispatcher::stop()). Implementations must be safe to call from
+  // another thread; the default no-op is for simple test fakes.
+  virtual void request_stop() {}
 
  protected:
   IHttpClient() = default;

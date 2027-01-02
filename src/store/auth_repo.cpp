@@ -482,4 +482,29 @@ Result<std::vector<AuditRecord>> AuthRepo::list_audit(std::size_t limit) const {
   return records;
 }
 
+Result<int> AuthRepo::purge_audit_older_than(std::string_view cutoff_utc) const {
+  if (!db_->is_open()) {
+    return Error{ErrorCode::db_error, "database connection is not open", "auth_repo"};
+  }
+  Result<Statement> statement =
+      db_->prepare("DELETE FROM audit_log WHERE ts_utc < ?1 RETURNING id");
+  if (!statement) {
+    return statement.error();
+  }
+  statement.value().bind(1, cutoff_utc);
+  int count = 0;
+  for (;;) {
+    bool has_row = false;
+    Status stepped = statement.value().step(has_row);
+    if (!stepped) {
+      return stepped.error();
+    }
+    if (!has_row) {
+      break;
+    }
+    ++count;
+  }
+  return count;
+}
+
 }  // namespace sentinel::store

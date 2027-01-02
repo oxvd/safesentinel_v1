@@ -90,6 +90,11 @@ void MotionGate::build_scope_mask() {
   }
   scope_mask_ = geom::rasterize_union_mask(gate_size_.width, gate_size_.height, zones_,
                                            options_.zone_margin_px);
+  if (cv::countNonZero(scope_mask_) == 0) {
+    // No configured zones (or degenerate polygons): explicitly fall back to
+    // full-frame motion scope so the camera is not reduced to heartbeats only.
+    scope_mask_ = cv::Mat(gate_size_.height, gate_size_.width, CV_8U, cv::Scalar::all(255));
+  }
 }
 
 void MotionGate::initialize_state(const cv::Mat& gray, std::int64_t now_mono_ms) {
@@ -140,14 +145,15 @@ GateDecision MotionGate::evaluate(const cv::Mat& bgr, std::int64_t now_mono_ms,
   const std::int64_t heartbeat_ms = seconds_to_ms(effective_heartbeat_s);
   const auto heartbeat_due = [&] { return now_mono_ms - last_detect_mono_ms_ >= heartbeat_ms; };
 
-  // 2. Global illumination shift: refresh the background and stay suppressed
-  //    for lighting_cooldown_ms unless the heartbeat is due.
-  cv::subtract(gray_, background_, diff_);
-  double mean_delta = 0.0;
+  // 2. Illumination shift: mean absolute delta over scope (signed mean would
+  //    cancel partial/mixed lighting changes). Refresh the background and stay
+  //    suppressed for lighting_cooldown_ms unless the heartbeat is due.
+  cv::absdiff(gray_, background_, diff_);
+  double mean_abs_delta = 0.0;
   if (mask_area > 0) {
-    mean_delta = cv::mean(diff_, scope_mask_)[0] / 255.0;
+    mean_abs_delta = cv::mean(diff_, scope_mask_)[0] / 255.0;
   }
-  if (mask_area > 0 && std::abs(mean_delta) > options_.lighting_change_ratio) {
+  if (mask_area > 0 && mean_abs_delta > options_.lighting_change_ratio) {
     gray_.copyTo(background_);
     last_lighting_change_mono_ms_ = now_mono_ms;
     ++lighting_events_;

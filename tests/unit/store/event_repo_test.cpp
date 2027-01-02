@@ -360,6 +360,30 @@ TEST(EventRepoTest, ListsEventsWithSnapshotForDiskPressurePurge) {
   EXPECT_EQ(listed.value()[2].id, "evt_snap_critical");
 }
 
+TEST(EventRepoTest, PurgesOnlyClosedEventsOlderThanCutoff) {
+  TempDbPath db_path("events_retention");
+  Database db = open_migrated(db_path);
+  EventRepo repo(db);
+  const EventRecord active_old =
+      make_event("evt_active_old", "cam1", "2025-01-01T00:00:00.000Z");
+  const EventRecord closed_old =
+      make_event("evt_closed_old", "cam1", "2025-01-01T00:00:00.000Z");
+  const EventRecord closed_new =
+      make_event("evt_closed_new", "cam1", "2026-06-01T00:00:00.000Z");
+  ASSERT_TRUE(repo.insert(active_old).ok());
+  ASSERT_TRUE(repo.insert(closed_old).ok());
+  ASSERT_TRUE(repo.insert(closed_new).ok());
+  ASSERT_TRUE(repo.close("evt_closed_old", "2025-01-02T00:00:00.000Z").ok());
+  ASSERT_TRUE(repo.close("evt_closed_new", "2026-06-02T00:00:00.000Z").ok());
+
+  const auto purged = repo.purge_closed_before("2025-06-01T00:00:00.000Z");
+  ASSERT_TRUE(purged.ok()) << purged.error().describe();
+  EXPECT_EQ(purged.value(), 1);
+  EXPECT_FALSE(repo.get("evt_closed_old").value().has_value());
+  EXPECT_TRUE(repo.get("evt_active_old").value().has_value());
+  EXPECT_TRUE(repo.get("evt_closed_new").value().has_value());
+}
+
 TEST(EventRepoTest, StartupRecoveryClosesActiveEventsAndFailsInterruptedClips) {
   TempDbPath db_path("events_recovery");
   Database db = open_migrated(db_path);

@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include "api/zip_archive.hpp"
 #include "api_test_support.hpp"
 #include "app/runtime.hpp"
@@ -511,7 +515,14 @@ TEST_F(ApiMediaSystemTest, SystemHealthLogsDiagnosticsBackupAndRestore) {
   EXPECT_EQ(diagnostics.body.find("SNAPSHOT-DATA"), std::string::npos);
   EXPECT_EQ(diagnostics.body.find("MP4CLIP"), std::string::npos);
 
-  // Online backup archive.
+  // Online backup archive (retention keeps the newest 20 saved archives).
+  std::filesystem::create_directories(data_dir_ / "backup");
+  const std::string oldest_backup = "sentinel-2024-01-01T00-00-00Z.zip";
+  for (int i = 0; i < 25; ++i) {
+    const std::string index = (i < 10 ? "0" : "") + std::to_string(i);
+    api_test::write_file(
+        data_dir_ / "backup" / ("sentinel-2024-01-01T00-00-" + index + "Z.zip"), "old");
+  }
   const Reply backup =
       admin.request("POST", "/api/system/backup", {}, "application/json", true, true);
   ASSERT_EQ(backup.status, 200) << backup.body;
@@ -532,13 +543,23 @@ TEST_F(ApiMediaSystemTest, SystemHealthLogsDiagnosticsBackupAndRestore) {
             std::string::npos);
   EXPECT_NE(backup_by_name.find("backup_meta.json"), backup_by_name.end());
   bool archive_saved = false;
+  std::size_t saved_zips = 0;
   for (const auto& entry : std::filesystem::directory_iterator(data_dir_ / "backup")) {
     if (entry.path().extension() == ".zip") {
-      archive_saved = true;
-      EXPECT_GT(std::filesystem::file_size(entry.path()), 1000U);
+      ++saved_zips;
+      if (std::filesystem::file_size(entry.path()) > 1000U) {
+        archive_saved = true;
+#ifndef _WIN32
+        struct stat info {};
+        ASSERT_EQ(::stat(entry.path().c_str(), &info), 0);
+        EXPECT_EQ(static_cast<unsigned>(info.st_mode) & 0777U, 0600U);
+#endif
+      }
     }
   }
   EXPECT_TRUE(archive_saved);
+  EXPECT_EQ(saved_zips, 20U);
+  EXPECT_FALSE(std::filesystem::exists(data_dir_ / "backup" / oldest_backup));
 
   // Restore: dry-run validation accepts the archive, live restore is refused.
   const Reply dry_run = admin.request("POST", "/api/system/restore?dry_run=1", backup.body,

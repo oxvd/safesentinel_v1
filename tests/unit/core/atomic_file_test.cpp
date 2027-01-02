@@ -96,6 +96,28 @@ TEST(AtomicFileTest, CreatesReplacesAndRestrictsPermissions) {
 #endif
 }
 
+TEST(AtomicFileTest, ReplaceMovesPreparedTempFileOverTarget) {
+  TempDir dir("atomic_replace");
+  const std::filesystem::path temp = dir.path() / "prepared";
+  const std::filesystem::path target = dir.path() / "final.json";
+  ASSERT_TRUE(write_file_atomic(temp, "new-content\n", /*owner_only=*/true).ok());
+  ASSERT_TRUE(write_file_atomic(target, "old-content\n", /*owner_only=*/true).ok());
+
+  const auto replaced = sentinel::core::replace_file_atomic(temp, target);
+  ASSERT_TRUE(replaced.ok()) << replaced.error().describe();
+  EXPECT_EQ(read_text(target), "new-content\n");
+  EXPECT_FALSE(std::filesystem::exists(temp));
+#ifndef _WIN32
+  EXPECT_EQ(mode_of(target), std::filesystem::perms::owner_read |
+                                 std::filesystem::perms::owner_write);
+#endif
+
+  const auto missing = sentinel::core::replace_file_atomic(dir.path() / "missing", target);
+  ASSERT_FALSE(missing.ok());
+  EXPECT_EQ(missing.error().code, ErrorCode::io_error);
+  EXPECT_EQ(read_text(target), "new-content\n");
+}
+
 TEST(AtomicFileTest, FailureLeavesTargetUntouchedAndRemovesTemp) {
   TempDir dir("atomic_file_fail");
   const std::filesystem::path target = dir.path() / "target";

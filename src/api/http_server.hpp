@@ -15,6 +15,10 @@ struct HttpServerOptions {
   std::size_t max_payload_bytes = 2U * 1024U * 1024U;
   int read_timeout_seconds = 30;
   int write_timeout_seconds = 30;
+  // Fixed bounded worker pool. Live MJPEG streams are capped separately
+  // (PreviewHub::kMaxLiveStreams = 8) so API requests always retain workers.
+  std::size_t worker_threads = 32;
+  std::size_t max_queued_requests = 64;
 };
 
 // Embedded HTTP server (cpp-httplib, Section 6.15): static web assets, API

@@ -219,4 +219,68 @@ Status write_file_atomic(const std::filesystem::path& final_path, std::string_vi
                        "atomic_file");
 }
 
+Status replace_file_atomic(const std::filesystem::path& temp_path,
+                           const std::filesystem::path& final_path) {
+  if (temp_path.empty() || final_path.empty()) {
+    return Status::error(ErrorCode::invalid_argument,
+                         "replace_file_atomic requires non-empty paths", "atomic_file");
+  }
+#ifdef _WIN32
+  HANDLE handle = CreateFileW(temp_path.c_str(), GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return Status::error(ErrorCode::io_error,
+                         "cannot open temporary file '" + temp_path.string() + "'",
+                         "atomic_file");
+  }
+  const BOOL flushed = FlushFileBuffers(handle);
+  CloseHandle(handle);
+  if (flushed == 0) {
+    DeleteFileW(temp_path.c_str());
+    return Status::error(ErrorCode::io_error,
+                         "cannot flush temporary file '" + temp_path.string() + "'",
+                         "atomic_file");
+  }
+  if (MoveFileExW(temp_path.c_str(), final_path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+    DeleteFileW(temp_path.c_str());
+    return Status::error(ErrorCode::io_error,
+                         "cannot replace '" + final_path.string() + "'", "atomic_file");
+  }
+  return Status::success();
+#else
+  const int fd = ::open(temp_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return Status::error(ErrorCode::io_error,
+                         "cannot open temporary file '" + temp_path.string() + "': " +
+                             std::strerror(errno),
+                         "atomic_file");
+  }
+  const int sync_rc = ::fsync(fd);
+  const int sync_errno = errno;
+  ::close(fd);
+  if (sync_rc != 0) {
+    ::unlink(temp_path.c_str());
+    return Status::error(ErrorCode::io_error,
+                         "cannot flush temporary file '" + temp_path.string() + "': " +
+                             std::strerror(sync_errno),
+                         "atomic_file");
+  }
+  if (::rename(temp_path.c_str(), final_path.c_str()) != 0) {
+    const int saved = errno;
+    ::unlink(temp_path.c_str());
+    return Status::error(ErrorCode::io_error,
+                         "cannot replace '" + final_path.string() + "': " +
+                             std::strerror(saved),
+                         "atomic_file");
+  }
+  const std::filesystem::path parent = final_path.parent_path();
+  if (!parent.empty()) {
+    (void)fsync_directory(parent);
+  }
+  return Status::success();
+#endif
+}
+
 }  // namespace sentinel::core

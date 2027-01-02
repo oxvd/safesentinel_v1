@@ -1,5 +1,6 @@
 #include "api/http_server.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <mutex>
@@ -43,6 +44,11 @@ struct ApiServer::Impl {
     server.set_write_timeout(options.write_timeout_seconds, 0);
     server.set_keep_alive_max_count(100);
     server.set_keep_alive_timeout(5);
+    const std::size_t workers = std::max<std::size_t>(1, options.worker_threads);
+    const std::size_t max_queued = std::max<std::size_t>(1, options.max_queued_requests);
+    server.new_task_queue = [workers, max_queued] {
+      return new httplib::ThreadPool(workers, workers, max_queued);
+    };
 
     server.set_exception_handler([this](const httplib::Request& req, httplib::Response& res,
                                         std::exception_ptr exception) {

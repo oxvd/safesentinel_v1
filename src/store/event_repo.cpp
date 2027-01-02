@@ -472,6 +472,32 @@ Result<std::vector<EventRecord>> EventRepo::list_with_evidence_before(
       });
 }
 
+Result<int> EventRepo::purge_closed_before(std::string_view cutoff_utc) const {
+  if (!db_->is_open()) {
+    return Error{ErrorCode::db_error, "database connection is not open", "event_repo"};
+  }
+  Result<Statement> statement = db_->prepare(
+      "DELETE FROM events WHERE event_state = 'closed' AND "
+      "COALESCE(closed_at_utc, started_at_utc) < ?1 RETURNING id");
+  if (!statement) {
+    return statement.error();
+  }
+  statement.value().bind(1, cutoff_utc);
+  int count = 0;
+  for (;;) {
+    bool has_row = false;
+    Status stepped = statement.value().step(has_row);
+    if (!stepped) {
+      return stepped.error();
+    }
+    if (!has_row) {
+      break;
+    }
+    ++count;
+  }
+  return count;
+}
+
 Status EventRepo::set_operator_status(std::string_view id, std::string_view operator_status,
                                       const std::optional<std::string>& acknowledged_at_utc,
                                       const std::optional<std::string>& acknowledged_by,

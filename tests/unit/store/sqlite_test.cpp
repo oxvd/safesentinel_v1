@@ -6,12 +6,18 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include "core/time.hpp"
 
@@ -320,6 +326,64 @@ TEST(SqliteTest, TransactionRollsBackWhenScopeExits) {
   ASSERT_TRUE(count.value().step(has_row).ok());
   ASSERT_TRUE(has_row);
   EXPECT_EQ(count.value().column_int64(0), 0);
+}
+
+TEST(SqliteTest, BackupIsAtomicOwnerOnlyAndReplacesDestination) {
+  TempDbPath db_file("sqlite_backup_source");
+  TempDbPath backup_file("sqlite_backup_dest");
+  auto opened = Database::open(db_file.path());
+  ASSERT_TRUE(opened.ok()) << opened.error().describe();
+  Database& db = opened.value();
+  ASSERT_TRUE(db.exec("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('row1');").ok());
+
+  {
+    std::ofstream old_destination(backup_file.path(), std::ios::binary | std::ios::trunc);
+    old_destination << "old-content";
+  }
+  ASSERT_TRUE(db.backup_to(backup_file.path()).ok());
+
+  {
+    std::ifstream stream(backup_file.path(), std::ios::binary);
+    std::string header(16, '\0');
+    stream.read(header.data(), static_cast<std::streamsize>(header.size()));
+    EXPECT_EQ(header.rfind("SQLite format 3", 0), 0U);
+  }
+#ifndef _WIN32
+  struct stat info {};
+  ASSERT_EQ(::stat(backup_file.path().c_str(), &info), 0);
+  EXPECT_EQ(static_cast<unsigned>(info.st_mode) & 0777U, 0600U);
+#endif
+  auto restored = Database::open(backup_file.path(), SqliteOptions{.read_only = true});
+  ASSERT_TRUE(restored.ok()) << restored.error().describe();
+  auto statement = restored.value().prepare("SELECT v FROM t");
+  ASSERT_TRUE(statement.ok());
+  bool has_row = false;
+  ASSERT_TRUE(statement.value().step(has_row).ok());
+  ASSERT_TRUE(has_row);
+  EXPECT_EQ(statement.value().column_text(0), "row1");
+  (void)restored.value().close();
+
+  // No leftover randomized temp files beside the backup.
+  for (const auto& entry : std::filesystem::directory_iterator(backup_file.path().parent_path())) {
+    const std::string name = entry.path().filename().string();
+    EXPECT_EQ(name.find(".tmp."), std::string::npos) << name;
+  }
+
+  // A failed replacement (destination is a directory) leaves it untouched and
+  // removes the staged temp file.
+  const std::filesystem::path blocked = backup_file.path().string() + ".blocked";
+  std::error_code ec;
+  std::filesystem::create_directories(blocked, ec);
+  ASSERT_FALSE(ec);
+  const auto failed = db.backup_to(blocked);
+  ASSERT_FALSE(failed.ok());
+  EXPECT_EQ(failed.error().code, ErrorCode::io_error);
+  EXPECT_TRUE(std::filesystem::is_directory(blocked));
+  for (const auto& entry : std::filesystem::directory_iterator(blocked.parent_path())) {
+    const std::string name = entry.path().filename().string();
+    EXPECT_EQ(name.find(".blocked.tmp."), std::string::npos) << name;
+  }
+  std::filesystem::remove_all(blocked, ec);
 }
 
 TEST(SqliteTest, MoveTransfersOwnership) {

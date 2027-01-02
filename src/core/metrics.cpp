@@ -18,10 +18,61 @@ double nearest_rank_percentile(const std::vector<double>& sorted, double percent
   return sorted[index];
 }
 
+std::string escape_label_component(std::string_view text) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size());
+  for (const char raw : text) {
+    const unsigned char ch = static_cast<unsigned char>(raw);
+    switch (ch) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case ',':
+        out += "\\,";
+        break;
+      case '=':
+        out += "\\=";
+        break;
+      case '{':
+        out += "\\{";
+        break;
+      case '}':
+        out += "\\}";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (ch < 0x20U || ch == 0x7fU) {
+          out += "\\x";
+          out.push_back(kHex[(ch >> 4U) & 0x0fU]);
+          out.push_back(kHex[ch & 0x0fU]);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
-MetricsRegistry::MetricsRegistry(std::size_t max_samples_per_histogram)
-    : max_samples_(max_samples_per_histogram == 0 ? kDefaultMaxSamples : max_samples_per_histogram) {}
+MetricsRegistry::MetricsRegistry(std::size_t max_samples_per_histogram, std::size_t max_series)
+    : max_samples_(max_samples_per_histogram == 0 ? kDefaultMaxSamples
+                                                  : std::min(max_samples_per_histogram,
+                                                             kMaxHistogramSamples)),
+      max_series_(max_series == 0 ? kDefaultMaxSeries : max_series) {}
 
 std::string MetricsRegistry::series_key(std::string_view name, const MetricLabels& labels) {
   if (labels.empty()) {
@@ -35,12 +86,16 @@ std::string MetricsRegistry::series_key(std::string_view name, const MetricLabel
       out.push_back(',');
     }
     first = false;
-    out += key;
+    out += escape_label_component(key);
     out.push_back('=');
-    out += value;
+    out += escape_label_component(value);
   }
   out.push_back('}');
   return out;
+}
+
+std::size_t MetricsRegistry::total_series_locked() const noexcept {
+  return counters_.size() + gauges_.size() + histograms_.size();
 }
 
 void MetricsRegistry::increment(std::string_view name, std::int64_t delta) {
@@ -50,7 +105,16 @@ void MetricsRegistry::increment(std::string_view name, std::int64_t delta) {
 void MetricsRegistry::increment(std::string_view name, const MetricLabels& labels, std::int64_t delta) {
   const std::string key = series_key(name, labels);
   std::lock_guard<std::mutex> lock(mutex_);
-  counters_[key] += delta;
+  const auto it = counters_.find(key);
+  if (it != counters_.end()) {
+    it->second += delta;
+    return;
+  }
+  if (total_series_locked() >= max_series_) {
+    ++dropped_series_;
+    return;
+  }
+  counters_.emplace(key, delta);
 }
 
 void MetricsRegistry::set_gauge(std::string_view name, double value) {
@@ -63,7 +127,16 @@ void MetricsRegistry::set_gauge(std::string_view name, const MetricLabels& label
   }
   const std::string key = series_key(name, labels);
   std::lock_guard<std::mutex> lock(mutex_);
-  gauges_[key] = value;
+  const auto it = gauges_.find(key);
+  if (it != gauges_.end()) {
+    it->second = value;
+    return;
+  }
+  if (total_series_locked() >= max_series_) {
+    ++dropped_series_;
+    return;
+  }
+  gauges_.emplace(key, value);
 }
 
 void MetricsRegistry::observe(std::string_view name, double value) {
@@ -76,7 +149,15 @@ void MetricsRegistry::observe(std::string_view name, const MetricLabels& labels,
   }
   const std::string key = series_key(name, labels);
   std::lock_guard<std::mutex> lock(mutex_);
-  Histogram& histogram = histograms_[key];
+  auto histogram_it = histograms_.find(key);
+  if (histogram_it == histograms_.end()) {
+    if (total_series_locked() >= max_series_) {
+      ++dropped_series_;
+      return;
+    }
+    histogram_it = histograms_.emplace(key, Histogram{}).first;
+  }
+  Histogram& histogram = histogram_it->second;
   if (histogram.samples.size() < max_samples_) {
     histogram.samples.push_back(value);
   } else {
@@ -195,6 +276,12 @@ void MetricsRegistry::reset() {
   counters_.clear();
   gauges_.clear();
   histograms_.clear();
+  dropped_series_ = 0;
+}
+
+std::uint64_t MetricsRegistry::dropped_series_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return dropped_series_;
 }
 
 }  // namespace sentinel::core

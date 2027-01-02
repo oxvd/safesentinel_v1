@@ -73,6 +73,63 @@ TEST(PreviewHubLiveTest, PublishesAndShutdownWakesWaiters) {
   EXPECT_FALSE(hub.live_wanted("cam1"));
 }
 
+TEST(PreviewHubLiveTest, WaitLiveAnyWakesForAnyCameraWithoutBusyPolling) {
+  PreviewHub hub;
+  std::vector<std::pair<std::string, LiveFrame>> frames;
+  const std::vector<std::string> cameras{"cam1", "cam2"};
+  const std::map<std::string, std::uint64_t> last{{"cam1", 0}, {"cam2", 0}};
+
+  // Timeout with no frames returns true and an empty batch.
+  EXPECT_TRUE(hub.wait_live_any(cameras, last, 20, frames));
+  EXPECT_TRUE(frames.empty());
+
+  hub.add_live_viewer("cam1");
+  hub.add_live_viewer("cam2");
+  hub.publish_live("cam2", "frame-2", 640, 360, 1000);
+  ASSERT_TRUE(hub.wait_live_any(cameras, last, 50, frames));
+  ASSERT_EQ(frames.size(), 1U);
+  EXPECT_EQ(frames[0].first, "cam2");
+  EXPECT_EQ(frames[0].second.seq, 1U);
+  EXPECT_EQ(frames[0].second.jpeg, "frame-2");
+
+  // After seq is updated, no new frames time out empty.
+  const std::map<std::string, std::uint64_t> updated{{"cam1", 0}, {"cam2", 1}};
+  EXPECT_TRUE(hub.wait_live_any(cameras, updated, 20, frames));
+  EXPECT_TRUE(frames.empty());
+
+  // Waiter wakes promptly on publish from another thread.
+  bool wait_ok = false;
+  std::thread publisher([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    hub.publish_live("cam1", "frame-1", 640, 360, 2000);
+  });
+  EXPECT_TRUE(hub.wait_live_any(cameras, updated, 2000, frames));
+  publisher.join();
+  wait_ok = frames.size() == 1U && frames[0].first == "cam1";
+  EXPECT_TRUE(wait_ok);
+
+  hub.shutdown();
+  EXPECT_FALSE(hub.wait_live_any(cameras, updated, 50, frames));
+}
+
+TEST(PreviewHubLiveTest, BoundsConcurrentLiveStreamSlots) {
+  PreviewHub hub;
+  for (std::size_t i = 0; i < PreviewHub::kMaxLiveStreams; ++i) {
+    EXPECT_TRUE(hub.try_acquire_live_stream());
+  }
+  EXPECT_EQ(hub.active_live_streams(), PreviewHub::kMaxLiveStreams);
+  EXPECT_FALSE(hub.try_acquire_live_stream());
+  hub.release_live_stream();
+  EXPECT_EQ(hub.active_live_streams(), PreviewHub::kMaxLiveStreams - 1);
+  EXPECT_TRUE(hub.try_acquire_live_stream());
+  for (std::size_t i = 0; i < PreviewHub::kMaxLiveStreams; ++i) {
+    hub.release_live_stream();
+  }
+  EXPECT_EQ(hub.active_live_streams(), 0U);
+  hub.release_live_stream();  // extra release is harmless
+  EXPECT_EQ(hub.active_live_streams(), 0U);
+}
+
 TEST(PreviewHubLiveTest, CleanLiveFrameAppliesPrivacyMaskAndResizes) {
   cv::Mat frame(90, 160, CV_8UC3, cv::Scalar(10, 20, 200));
   PrivacyMaskDefinition mask;

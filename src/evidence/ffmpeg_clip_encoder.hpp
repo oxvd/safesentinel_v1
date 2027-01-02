@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -52,9 +53,11 @@ class FfmpegClipEncoder final : public ClipEncoder {
   [[nodiscard]] std::string_view extension() const noexcept;
   [[nodiscard]] core::Result<std::filesystem::path> encode(
       const ClipEncodeRequest& request) override;
+  void request_stop() override;
 
  private:
   ClipCodec codec_;
+  std::atomic<bool> cancel_requested_{false};
 };
 
 // Probes the ADR-002 chain and returns an encoder for every healthy codec, in

@@ -28,6 +28,8 @@ class SystemEventRepo {
 
   Status insert(const SystemEventRecord& record) const;
   Result<std::vector<SystemEventRecord>> list_recent(std::size_t limit = 100) const;
+  // Retention: deletes system events whose ts_utc is older than cutoff_utc.
+  Result<int> purge_older_than(std::string_view cutoff_utc) const;
 
  private:
   Database* db_;

@@ -3,14 +3,17 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -82,6 +85,50 @@ class FakeHttp final : public IHttpClient {
   HttpResponse response;
   std::function<HttpResponse(const HttpRequest&)> handler;
   std::vector<HttpRequest> requests;
+};
+
+class BlockingHttp final : public IHttpClient {
+ public:
+  HttpResponse send(const HttpRequest&) override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    entered_ = true;
+    cv_.notify_all();
+    cv_.wait(lock, [this] { return cancelled_ || released_; });
+    HttpResponse response;
+    if (cancelled_) {
+      response.transport_ok = false;
+      response.error = "cancelled";
+    } else {
+      response.transport_ok = true;
+      response.status = 200;
+    }
+    return response;
+  }
+  void request_stop() override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+  }
+  bool wait_entered() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return entered_; });
+  }
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  bool cancelled_ = false;
+  bool released_ = false;
 };
 
 json base_document() {
@@ -566,6 +613,49 @@ TEST_F(AlertDispatcherTest, PurgesOldOutboxRows) {
   now_ms_ += 91LL * 86'400'000LL;
   dispatcher_->purge_old_rows();
   EXPECT_TRUE(alerts_for("evt_old").empty());
+}
+
+TEST_F(AlertDispatcherTest, StopCancelsInFlightDeliveryAndReleasesClaim) {
+  auto parsed = parse_alert_runtime_config(
+      base_document(), env_from({{"HOOK_URL", "http://127.0.0.1:1/hook"},
+                                 {"HOOK_SECRET", "secret"}}));
+  ASSERT_TRUE(parsed.ok()) << parsed.error().describe();
+  auto blocking = std::make_unique<BlockingHttp>();
+  BlockingHttp* blocking_ptr = blocking.get();
+  AlertDispatcherOptions options;
+  options.site_name = parsed.value().site_name;
+  options.site_timezone = parsed.value().site_timezone;
+  options.data_dir = data_dir_;
+  options.config = std::move(parsed.value());
+  options.alert_repo = alert_repo_.get();
+  options.event_repo = event_repo_.get();
+  options.system_event_repo = system_repo_.get();
+  options.metrics = &metrics_;
+  options.background = true;
+  options.poll_interval_ms = 10;
+  options.http_client = std::move(blocking);
+  options.now_utc_ms = [this] { return now_ms_; };
+  options.mono_ms = [this] { return mono_ms_; };
+  auto dispatcher = std::make_unique<AlertDispatcher>(std::move(options));
+  ASSERT_TRUE(dispatcher->start().ok());
+
+  add_event("evt_block", "r_hook", "high", "2026-01-01T12:00:00.000Z");
+  dispatcher->on_event_confirmed("evt_block");
+  ASSERT_TRUE(blocking_ptr->wait_entered());
+
+  const auto started = std::chrono::steady_clock::now();
+  dispatcher->stop();
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+  EXPECT_LT(elapsed_ms, 1000);
+  dispatcher.reset();
+
+  const auto rows = alerts_for("evt_block");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0].status, "pending");
+  EXPECT_EQ(rows[0].attempts, 0);
+  EXPECT_FALSE(rows[0].claimed_by.has_value());
 }
 
 TEST_F(AlertDispatcherTest, ClipReadyAndClosedHooksRequireFlags) {

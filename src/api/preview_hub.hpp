@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <opencv2/core/mat.hpp>
@@ -52,8 +53,21 @@ class PreviewHub {
   [[nodiscard]] int live_viewers(std::string_view camera_id) const;
   bool wait_live(std::string_view camera_id, std::uint64_t after_seq, int timeout_ms,
                  LiveFrame& out);
+  // Condition wait for multiplexed streams: blocks until any camera in
+  // `camera_ids` has a frame newer than its after_seq, timeout expires, or the
+  // hub shuts down. Returns false only when shutting down.
+  bool wait_live_any(const std::vector<std::string>& camera_ids,
+                     const std::map<std::string, std::uint64_t>& after_seq, int timeout_ms,
+                     std::vector<std::pair<std::string, LiveFrame>>& out);
   [[nodiscard]] bool live_frame_after(std::string_view camera_id, std::uint64_t after_seq,
                                       LiveFrame& out) const;
+
+  // Bounds long-lived HTTP stream connections so they can never occupy the
+  // entire HTTP worker pool. Returns false when capacity is exhausted.
+  [[nodiscard]] bool try_acquire_live_stream();
+  void release_live_stream();
+  [[nodiscard]] std::size_t active_live_streams() const;
+  static constexpr std::size_t kMaxLiveStreams = 8;
   void publish_overlay(std::string_view camera_id, std::string overlay_json);
   [[nodiscard]] std::optional<std::string> overlay(std::string_view camera_id) const;
 
@@ -81,6 +95,7 @@ class PreviewHub {
   mutable std::mutex mutex_;
   mutable std::condition_variable live_cv_;
   mutable bool stopping_ = false;
+  std::size_t active_live_streams_ = 0;
   std::map<std::string, Entry> entries_;
 };
 

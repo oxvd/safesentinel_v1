@@ -153,7 +153,11 @@ std::filesystem::path normalize_output_path(const std::filesystem::path& path,
 }
 
 Status encode_clip(const ClipCodecCandidate& candidate, const ClipEncodeRequest& request,
-                   const std::filesystem::path& temp_path) {
+                   const std::filesystem::path& temp_path,
+                   const std::atomic<bool>* cancel_requested) {
+  if (cancel_requested != nullptr && cancel_requested->load()) {
+    return Status::error(ErrorCode::cancelled, "clip encode cancelled", "evidence");
+  }
   const cv::Mat first = decode_jpeg(std::string_view(request.frames.front().jpeg));
   if (first.empty()) {
     return Status::error(ErrorCode::validation_error, "clip frame 0 is not a decodable JPEG",
@@ -253,6 +257,9 @@ Status encode_clip(const ClipCodecCandidate& candidate, const ClipEncodeRequest&
   }
 
   for (std::size_t index = 0; index < request.frames.size(); ++index) {
+    if (cancel_requested != nullptr && cancel_requested->load()) {
+      return Status::error(ErrorCode::cancelled, "clip encode cancelled", "evidence");
+    }
     const cv::Mat bgr =
         index == 0 ? first : decode_jpeg(std::string_view(request.frames[index].jpeg));
     if (bgr.empty()) {
@@ -368,6 +375,8 @@ std::string_view FfmpegClipEncoder::extension() const noexcept {
   return clip_codec_candidate(codec_).extension;
 }
 
+void FfmpegClipEncoder::request_stop() { cancel_requested_.store(true); }
+
 core::Result<std::filesystem::path> FfmpegClipEncoder::encode(
     const ClipEncodeRequest& request) {
   if (request.frames.empty()) {
@@ -397,7 +406,8 @@ core::Result<std::filesystem::path> FfmpegClipEncoder::encode(
     std::filesystem::remove(temp_path, ignored);
   }
 
-  const Status encoded = encode_clip(candidate, request, temp_path);
+  cancel_requested_.store(false);
+  const Status encoded = encode_clip(candidate, request, temp_path, &cancel_requested_);
   if (!encoded) {
     std::error_code ignored;
     std::filesystem::remove(temp_path, ignored);

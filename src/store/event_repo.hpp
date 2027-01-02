@@ -100,6 +100,10 @@ class EventRepo {
   // Events that still hold a snapshot path, ordered for disk-pressure purge:
   // low severity first, then oldest first.
   Result<std::vector<EventRecord>> list_events_with_snapshot() const;
+  // Retention: deletes closed events whose closed_at_utc (or started_at_utc
+  // when missing) is older than cutoff_utc. Active events are never purged;
+  // feedback/alerts/snapshot_index rows cascade.
+  Result<int> purge_closed_before(std::string_view cutoff_utc) const;
   // Events started before `started_before_utc` that still reference a snapshot
   // or clip file (retention purge), oldest first.
   Result<std::vector<EventRecord>> list_with_evidence_before(std::string_view started_before_utc,

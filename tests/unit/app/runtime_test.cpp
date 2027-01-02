@@ -248,7 +248,8 @@ TEST_F(RuntimeTest, StartsRunsFileCameraAndStopsCleanly) {
   EXPECT_FALSE(runtime.running());
   runtime.stop();  // idempotent
 
-  // Final camera_health row was flushed as stopped; DB is intact and at v1.
+  // Final camera_health row was flushed as stopped; DB is intact and at the
+  // latest schema version.
   auto reopened = Database::open(data_dir_ / "sentinel.db");
   ASSERT_TRUE(reopened.ok()) << reopened.error().describe();
   HealthRepo final_repo(reopened.value());
@@ -260,7 +261,7 @@ TEST_F(RuntimeTest, StartsRunsFileCameraAndStopsCleanly) {
   EXPECT_TRUE(reopened.value().quick_check().ok());
   auto schema_version = sentinel::store::current_schema_version(reopened.value());
   ASSERT_TRUE(schema_version.ok()) << schema_version.error().describe();
-  EXPECT_EQ(schema_version.value(), 2);
+  EXPECT_EQ(schema_version.value(), 3);
   (void)reopened.value().close();
 
   // Structured lifecycle logs (Section 6.16).

@@ -18,4 +18,12 @@ namespace sentinel::core {
 Status write_file_atomic(const std::filesystem::path& final_path, std::string_view bytes,
                          bool owner_only);
 
+// Durably replaces final_path with an already-written temporary file in the
+// same directory: flushes the temp file, atomically renames over final_path
+// (MoveFileExW REPLACE_EXISTING|WRITE_THROUGH on Windows) and syncs the parent
+// directory on POSIX. On failure the temp file is removed and final_path is
+// left untouched.
+Status replace_file_atomic(const std::filesystem::path& temp_path,
+                           const std::filesystem::path& final_path);
+
 }  // namespace sentinel::core

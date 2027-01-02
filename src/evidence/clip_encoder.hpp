@@ -36,6 +36,9 @@ class ClipEncoder {
   [[nodiscard]] virtual std::string_view codec_name() const noexcept = 0;
   [[nodiscard]] virtual core::Result<std::filesystem::path> encode(
       const ClipEncodeRequest& request) = 0;
+  // Requests cancellation of an in-flight encode (shutdown deadline). The
+  // encoder should return promptly with ErrorCode::cancelled.
+  virtual void request_stop() {}
 
  protected:
   ClipEncoder() = default;

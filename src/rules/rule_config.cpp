@@ -57,30 +57,165 @@ std::optional<geom::Vec2> parse_vec2(const json& value) {
   return geom::Vec2{value[0].get<double>(), value[1].get<double>()};
 }
 
-geom::Polygon parse_polygon(const json& value) {
-  geom::Polygon polygon;
-  if (!value.is_array()) {
-    return polygon;
+std::optional<geom::DirectionVector> parse_direction_strict(const json& value,
+                                                            double default_tolerance) {
+  if (!value.is_object()) {
+    return std::nullopt;
   }
+  const auto from_it = value.find("from");
+  const auto to_it = value.find("to");
+  if (from_it == value.end() || to_it == value.end()) {
+    return std::nullopt;
+  }
+  const auto from = parse_vec2(*from_it);
+  const auto to = parse_vec2(*to_it);
+  if (!from.has_value() || !to.has_value() || !std::isfinite(from->x) ||
+      !std::isfinite(from->y) || !std::isfinite(to->x) || !std::isfinite(to->y) ||
+      from->x < 0.0 || from->x > 1.0 || from->y < 0.0 || from->y > 1.0 ||
+      to->x < 0.0 || to->x > 1.0 || to->y < 0.0 || to->y > 1.0) {
+    return std::nullopt;
+  }
+  const double tolerance = num_or(value, "tolerance_deg", default_tolerance);
+  if (!std::isfinite(tolerance) || tolerance < 0.0 || tolerance > 180.0) {
+    return std::nullopt;
+  }
+  geom::DirectionVector direction;
+  direction.from = *from;
+  direction.to = *to;
+  direction.tolerance_deg = tolerance;
+  return direction;
+}
+
+std::optional<geom::Polygon> parse_polygon_strict(const json& value, std::string& error) {
+  if (!value.is_array() || value.size() < 3U) {
+    error = "polygon must have at least 3 vertices";
+    return std::nullopt;
+  }
+  geom::Polygon polygon;
+  polygon.reserve(value.size());
   for (const auto& item : value) {
-    if (item.is_array() && item.size() == 2 && item[0].is_number() && item[1].is_number()) {
-      polygon.push_back(
-          geom::Point{item[0].get<float>(), item[1].get<float>()});
+    if (!item.is_array() || item.size() != 2U || !item[0].is_number() ||
+        !item[1].is_number()) {
+      error = "polygon vertex must be a [x, y] number pair";
+      return std::nullopt;
     }
+    const double x = item[0].get<double>();
+    const double y = item[1].get<double>();
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0 || x > 1.0 || y < 0.0 ||
+        y > 1.0) {
+      error = "polygon vertices must be normalized coordinates in [0, 1]";
+      return std::nullopt;
+    }
+    polygon.push_back(geom::Point{static_cast<float>(x), static_cast<float>(y)});
+  }
+  if (geom::polygon_area(polygon) <= 1e-9) {
+    error = "polygon has zero area";
+    return std::nullopt;
   }
   return polygon;
 }
 
-geom::DirectionVector parse_direction(const json& value, double default_tolerance) {
-  geom::DirectionVector direction;
-  const auto from = parse_vec2(value.value("from", json::array()));
-  const auto to = parse_vec2(value.value("to", json::array()));
-  if (from.has_value() && to.has_value()) {
-    direction.from = *from;
-    direction.to = *to;
+std::optional<Error> validate_rule_definition(const RuleDefinition& definition) {
+  const RuleParams& p = definition.params;
+  std::optional<Error> error;
+  const auto check = [&](const char* field, double value, double min_value, double max_value,
+                         bool min_exclusive = false) {
+    if (error.has_value()) {
+      return;
+    }
+    if (!std::isfinite(value) || (min_exclusive ? value <= min_value : value < min_value) ||
+        value > max_value) {
+      error = Error{ErrorCode::invalid_argument,
+                    "rule '" + definition.id + "' params." + field + " is out of range",
+                    definition.id};
+    }
+  };
+  check("min_dwell_seconds", p.min_dwell_seconds, 0.0, 86400.0);
+  check("max_radius_norm", p.max_radius_norm, 0.0, 1.0, /*min_exclusive=*/true);
+  check("max_radius_world", p.max_radius_world, 0.0, 10000.0);
+  check("min_speed_norm", p.min_speed_norm, 0.0, 100.0);
+  check("max_speed_norm", p.max_speed_norm, 0.0, 100.0);
+  check("max_speed_world_mps", p.max_speed_world_mps, 0.0, 1000.0);
+  check("min_track_age_seconds", p.min_track_age_seconds, 0.0, 3600.0);
+  if (!error && (p.min_speed_samples < 1 || p.min_speed_samples > 1000)) {
+    error = Error{ErrorCode::invalid_argument,
+                  "rule '" + definition.id + "' params.min_speed_samples is out of range",
+                  definition.id};
   }
-  direction.tolerance_deg = num_or(value, "tolerance_deg", default_tolerance);
-  return direction;
+  check("tolerance_deg", p.tolerance_deg, 0.0, 180.0);
+  check("min_travel_time_seconds", p.min_travel_time_seconds, 0.0, 3600.0);
+  check("min_distance_norm", p.min_distance_norm, 0.0, 1.0);
+  check("max_distance_norm", p.max_distance_norm, 0.0, 1.0, /*min_exclusive=*/true);
+  check("max_distance_world_m", p.max_distance_world_m, 0.0, 10000.0);
+  check("vehicle_min_speed_norm", p.vehicle_min_speed_norm, 0.0, 100.0);
+  check("rel_speed_min", p.rel_speed_min, 0.0, 100.0);
+  check("min_dwell_seconds", p.proximity_min_dwell_seconds, 0.0, 3600.0);
+  if (!error && (p.ignore_lost_ms < 0 || p.ignore_lost_ms > 600000)) {
+    error = Error{ErrorCode::invalid_argument,
+                  "rule '" + definition.id + "' params.ignore_lost_ms is out of range",
+                  definition.id};
+  }
+  if (!error && (p.max_count < 1 || p.max_count > 100000)) {
+    error = Error{ErrorCode::invalid_argument,
+                  "rule '" + definition.id + "' params.max_count is out of range",
+                  definition.id};
+  }
+  check("count_lost_grace_ms", static_cast<double>(p.count_lost_grace_ms), 0.0, 600000.0);
+  check("z_threshold", p.z_threshold, 1.5, 20.0, /*min_exclusive=*/true);
+  check("min_absolute_delta", p.min_absolute_delta, 0.0, 100000.0);
+  for (const auto& [metric, delta] : p.min_absolute_delta_by_metric) {
+    (void)metric;
+    check("min_absolute_delta", delta, 0.0, 100000.0);
+  }
+  check("min_confidence", p.min_confidence, 0.0, 1.0);
+  check("min_score", definition.min_score, 0.0, 1.0);
+  if (!error &&
+      (!std::isfinite(definition.escalate_after_seconds) ||
+       definition.escalate_after_seconds < 0.0 || definition.escalate_after_seconds > 604800.0 ||
+       (definition.escalate_after_seconds > 0.0 && definition.escalate_after_seconds < 1.0))) {
+    error = Error{ErrorCode::invalid_argument,
+                  "rule '" + definition.id + "' escalate_after_seconds is out of range",
+                  definition.id};
+  }
+  check("max_event_seconds", definition.max_event_seconds, 0.0, 86400.0);
+  if (!error && (definition.persistence.min_hits < 1 ||
+                 definition.persistence.min_hits > 1000)) {
+    error = Error{ErrorCode::invalid_argument,
+                  "rule '" + definition.id + "' persistence.min_hits is out of range",
+                  definition.id};
+  }
+  check("persistence.window_seconds", definition.persistence.window_seconds, 0.0, 3600.0,
+        /*min_exclusive=*/true);
+  check("persistence.release_seconds", definition.persistence.release_seconds, 0.0, 3600.0);
+  check("cooldown.seconds", definition.cooldown.seconds, 0.0, 604800.0);
+  if (!error && definition.type == RuleType::proximity && p.class_b.empty()) {
+    error = Error{ErrorCode::invalid_argument,
+                  "proximity rule '" + definition.id +
+                      "' requires params.class_b or paired_classes",
+                  definition.id};
+  }
+  if (!error && definition.type != RuleType::line_crossing && definition.zones.empty()) {
+    error = Error{ErrorCode::invalid_argument,
+                  "rule '" + definition.id + "' requires at least one zone", definition.id};
+  }
+  if (!error && definition.type == RuleType::line_crossing) {
+    const auto& line = p.line;
+    if (!std::isfinite(line.a.x) || !std::isfinite(line.a.y) || !std::isfinite(line.b.x) ||
+        !std::isfinite(line.b.y) || line.a.x < 0.0 || line.a.x > 1.0 || line.a.y < 0.0 ||
+        line.a.y > 1.0 || line.b.x < 0.0 || line.b.x > 1.0 || line.b.y < 0.0 ||
+        line.b.y > 1.0) {
+      error = Error{ErrorCode::invalid_argument,
+                    "line_crossing rule '" + definition.id +
+                        "' params.line endpoints must be normalized coordinates in [0,1]",
+                    definition.id};
+    } else if (std::hypot(line.a.x - line.b.x, line.a.y - line.b.y) <= 1e-9) {
+      error = Error{ErrorCode::invalid_argument,
+                    "line_crossing rule '" + definition.id +
+                        "' params.line endpoints must differ",
+                    definition.id};
+    }
+  }
+  return error;
 }
 
 std::vector<std::string> parse_class_set(const json& value) {
@@ -190,8 +325,17 @@ core::Result<bool> apply_params(RuleDefinition& definition, const json& params) 
       override_number(params, "min_travel_time_seconds", p.min_travel_time_seconds);
       override_number(params, "min_distance_norm", p.min_distance_norm);
       const auto direction = params.find("direction");
-      if (direction != params.end() && direction->is_object()) {
-        p.direction = parse_direction(*direction, p.tolerance_deg);
+      if (direction != params.end()) {
+        const auto parsed_direction =
+            direction->is_object() ? parse_direction_strict(*direction, p.tolerance_deg)
+                                   : std::nullopt;
+        if (!parsed_direction.has_value()) {
+          return Error{ErrorCode::invalid_argument,
+                       "wrong_direction rule '" + definition.id +
+                           "' has an invalid params.direction",
+                       definition.id};
+        }
+        p.direction = *parsed_direction;
       }
       break;
     }
@@ -295,8 +439,10 @@ core::Result<bool> apply_params(RuleDefinition& definition, const json& params) 
 
 }  // namespace
 
-core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
-                                               std::string_view camera_id) {
+namespace {
+
+core::Result<CameraRuleSet> parse_camera_rules_impl(const nlohmann::json& document,
+                                                    std::string_view camera_id) {
   if (!document.is_object()) {
     return Error{ErrorCode::invalid_argument, "site config must be a JSON object",
                  "rule_config"};
@@ -390,15 +536,57 @@ core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
   }
 
   // Zones (geometry + allowed direction).
-  if (const auto zones = camera->find("zones"); zones != camera->end() && zones->is_array()) {
+  std::set<std::string> zone_ids;
+  if (const auto zones = camera->find("zones"); zones != camera->end()) {
+    if (!zones->is_array()) {
+      return Error{ErrorCode::invalid_argument,
+                   "camera '" + result.camera_id + "' zones must be an array",
+                   result.camera_id};
+    }
     for (const auto& entry : *zones) {
+      if (!entry.is_object()) {
+        return Error{ErrorCode::invalid_argument,
+                     "camera '" + result.camera_id + "' zone entry must be an object",
+                     result.camera_id};
+      }
       ZoneRuleView view;
       view.id = str_or(entry, "id", {});
-      view.polygon = parse_polygon(entry.value("polygon", json::array()));
-      if (entry.contains("direction") && entry.at("direction").is_object()) {
-        view.direction = parse_direction(entry.at("direction"), 30.0);
+      if (view.id.empty()) {
+        return Error{ErrorCode::invalid_argument,
+                     "camera '" + result.camera_id + "' zone requires a non-empty id",
+                     result.camera_id};
       }
-      if (entry.contains("baseline") && entry.at("baseline").is_object()) {
+      if (!zone_ids.insert(view.id).second) {
+        return Error{ErrorCode::invalid_argument,
+                     "camera '" + result.camera_id + "' has duplicate zone id '" + view.id + "'",
+                     result.camera_id};
+      }
+      const auto polygon_it = entry.find("polygon");
+      if (polygon_it == entry.end()) {
+        return Error{ErrorCode::invalid_argument,
+                     "zone '" + view.id + "' is missing its polygon", view.id};
+      }
+      std::string polygon_error;
+      const auto polygon = parse_polygon_strict(*polygon_it, polygon_error);
+      if (!polygon.has_value()) {
+        return Error{ErrorCode::invalid_argument,
+                     "zone '" + view.id + "' has an invalid polygon: " + polygon_error,
+                     view.id};
+      }
+      view.polygon = *polygon;
+      if (entry.contains("direction")) {
+        const auto direction = parse_direction_strict(entry.at("direction"), 30.0);
+        if (!direction.has_value()) {
+          return Error{ErrorCode::invalid_argument,
+                       "zone '" + view.id + "' has an invalid direction", view.id};
+        }
+        view.direction = *direction;
+      }
+      if (entry.contains("baseline")) {
+        if (!entry.at("baseline").is_object()) {
+          return Error{ErrorCode::invalid_argument,
+                       "zone '" + view.id + "' baseline must be an object", view.id};
+        }
         view.baseline_enabled = bool_or(entry.at("baseline"), "enabled", true);
       }
       result.zones.push_back(std::move(view));
@@ -466,7 +654,19 @@ core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
     return Error{crypto.error().code, crypto.error().message, "rule_config"};
   }
 
-  for (const auto& rule_json : camera->value("rules", json::array())) {
+  const auto rules_it = camera->find("rules");
+  if (rules_it != camera->end() && !rules_it->is_array()) {
+    return Error{ErrorCode::invalid_argument,
+                 "camera '" + result.camera_id + "' rules must be an array", result.camera_id};
+  }
+  const json kEmptyRules = json::array();
+  const json& rules_json = rules_it != camera->end() ? *rules_it : kEmptyRules;
+  for (const auto& rule_json : rules_json) {
+    if (!rule_json.is_object()) {
+      return Error{ErrorCode::invalid_argument,
+                   "camera '" + result.camera_id + "' rule entry must be an object",
+                   result.camera_id};
+    }
     const auto type = parse_rule_type(str_or(rule_json, "type", {}));
     if (!type.has_value()) {
       continue;  // reserved schema rule types are inactive in v1
@@ -493,11 +693,22 @@ core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
     if (rule_json.contains("zone") && rule_json.at("zone").is_string()) {
       definition.zones.push_back(rule_json.at("zone").get<std::string>());
     }
-    if (rule_json.contains("zones") && rule_json.at("zones").is_array()) {
+    if (rule_json.contains("zones")) {
+      if (!rule_json.at("zones").is_array()) {
+        return Error{ErrorCode::invalid_argument,
+                     "rule '" + definition.id + "' zones must be an array", definition.id};
+      }
       for (const auto& zone : rule_json.at("zones")) {
         if (zone.is_string()) {
           definition.zones.push_back(zone.get<std::string>());
         }
+      }
+    }
+    for (const std::string& zone_id : definition.zones) {
+      if (zone_ids.find(zone_id) == zone_ids.end()) {
+        return Error{ErrorCode::invalid_argument,
+                     "rule '" + definition.id + "' references unknown zone '" + zone_id + "'",
+                     definition.id};
       }
     }
     definition.schedule = str_or(rule_json, "schedule", "always");
@@ -506,18 +717,24 @@ core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
     definition.min_score = num_or(rule_json, "min_score", 0.6);
     definition.escalate_after_seconds =
         num_or(rule_json, "escalate_after_seconds", 0.0);
-    definition.max_event_seconds = std::max(0.0, num_or(rule_json, "max_event_seconds", 0.0));
+    definition.max_event_seconds = num_or(rule_json, "max_event_seconds", 0.0);
     apply_type_defaults(definition, bucket_minutes);
 
-    const json& params = rule_json.contains("params") && rule_json.at("params").is_object()
-                             ? rule_json.at("params")
-                             : kEmptyObject;
+    if (rule_json.contains("params") && !rule_json.at("params").is_object()) {
+      return Error{ErrorCode::invalid_argument,
+                   "rule '" + definition.id + "' params must be an object", definition.id};
+    }
+    const json& params = rule_json.contains("params") ? rule_json.at("params") : kEmptyObject;
     const core::Result<bool> applied = apply_params(definition, params);
     if (!applied) {
       return applied.error();
     }
 
-    if (rule_json.contains("persistence") && rule_json.at("persistence").is_object()) {
+    if (rule_json.contains("persistence")) {
+      if (!rule_json.at("persistence").is_object()) {
+        return Error{ErrorCode::invalid_argument,
+                     "rule '" + definition.id + "' persistence must be an object", definition.id};
+      }
       const json& persistence = rule_json.at("persistence");
       definition.persistence.min_hits =
           int_or(persistence, "min_hits", definition.persistence.min_hits);
@@ -526,7 +743,11 @@ core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
       definition.persistence.release_seconds =
           num_or(persistence, "release_seconds", definition.persistence.release_seconds);
     }
-    if (rule_json.contains("cooldown") && rule_json.at("cooldown").is_object()) {
+    if (rule_json.contains("cooldown")) {
+      if (!rule_json.at("cooldown").is_object()) {
+        return Error{ErrorCode::invalid_argument,
+                     "rule '" + definition.id + "' cooldown must be an object", definition.id};
+      }
       const json& cooldown = rule_json.at("cooldown");
       definition.cooldown.seconds =
           num_or(cooldown, "seconds", definition.cooldown.seconds);
@@ -538,11 +759,29 @@ core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
       }
       definition.cooldown.scope = *scope;
     }
+    if (const auto invalid = validate_rule_definition(definition); invalid.has_value()) {
+      return *invalid;
+    }
     definition.rule_version = core::crypto::sha256_hex(rule_json.dump()).substr(0, 12);
     result.rules.push_back(std::move(definition));
   }
 
   return result;
+}
+
+}  // namespace
+
+core::Result<CameraRuleSet> parse_camera_rules(const nlohmann::json& document,
+                                               std::string_view camera_id) {
+  try {
+    return parse_camera_rules_impl(document, camera_id);
+  } catch (const nlohmann::json::exception& error) {
+    return Error{ErrorCode::invalid_argument,
+                 "malformed rule configuration: " + std::string(error.what()), "rule_config"};
+  } catch (const std::exception& error) {
+    return Error{ErrorCode::invalid_argument,
+                 "invalid rule configuration: " + std::string(error.what()), "rule_config"};
+  }
 }
 
 }  // namespace sentinel::rules

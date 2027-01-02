@@ -231,10 +231,25 @@ TEST(AuthRepoTest, RecordsAndListsAuditEntriesAndRejectsClosedDb) {
   EXPECT_EQ(entries.value()[1].remote_addr, "192.168.1.10");
   EXPECT_EQ(repo.list_audit(1).value().size(), 1U);
 
+  AuditRecord old;
+  old.ts_utc = "2025-01-01T00:00:00.000Z";
+  old.actor = "system";
+  old.action = "auth.login";
+  ASSERT_TRUE(repo.insert_audit(old).ok());
+  const auto purged = repo.purge_audit_older_than("2025-06-01T00:00:00.000Z");
+  ASSERT_TRUE(purged.ok()) << purged.error().describe();
+  EXPECT_EQ(purged.value(), 1);
+  const auto after_purge = repo.list_audit(10);
+  ASSERT_TRUE(after_purge.ok());
+  ASSERT_EQ(after_purge.value().size(), 2U);
+  EXPECT_EQ(after_purge.value()[0].action, "config.apply");
+  EXPECT_EQ(after_purge.value()[1].action, "auth.login");
+
   Database closed;
   AuthRepo closed_repo(closed);
   EXPECT_EQ(closed_repo.count_admins().error().code, ErrorCode::db_error);
   EXPECT_EQ(closed_repo.list_users().error().code, ErrorCode::db_error);
   EXPECT_EQ(closed_repo.get_session("h").error().code, ErrorCode::db_error);
   EXPECT_EQ(closed_repo.insert_audit(first).error().code, ErrorCode::db_error);
+  EXPECT_EQ(closed_repo.purge_audit_older_than("t").error().code, ErrorCode::db_error);
 }

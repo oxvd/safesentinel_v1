@@ -74,4 +74,29 @@ Result<std::vector<SystemEventRecord>> SystemEventRepo::list_recent(std::size_t 
   return records;
 }
 
+Result<int> SystemEventRepo::purge_older_than(std::string_view cutoff_utc) const {
+  if (!db_->is_open()) {
+    return Error{ErrorCode::db_error, "database connection is not open", "system_event_repo"};
+  }
+  Result<Statement> statement =
+      db_->prepare("DELETE FROM system_events WHERE ts_utc < ?1 RETURNING id");
+  if (!statement) {
+    return statement.error();
+  }
+  statement.value().bind(1, cutoff_utc);
+  int count = 0;
+  for (;;) {
+    bool has_row = false;
+    Status stepped = statement.value().step(has_row);
+    if (!stepped) {
+      return stepped.error();
+    }
+    if (!has_row) {
+      break;
+    }
+    ++count;
+  }
+  return count;
+}
+
 }  // namespace sentinel::store

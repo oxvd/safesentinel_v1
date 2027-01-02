@@ -87,6 +87,7 @@ struct AlertDispatcher::Impl {
   std::mutex mutex;
   std::condition_variable cv;
   bool stopping = false;
+  std::atomic<bool> stop_requested{false};
   bool started = false;
   bool wake_pending = false;
   std::thread thread;
@@ -405,7 +406,22 @@ struct AlertDispatcher::Impl {
     }
     int attempted = 0;
     const auto config = current_config();
-    for (const store::AlertRecord& alert : due.value()) {
+    const auto release_claims_from = [&](std::size_t from) {
+      for (std::size_t j = from; j < due.value().size(); ++j) {
+        const Status released =
+            options.alert_repo->release_claim(due.value()[j].id, now_utc_text);
+        if (!released) {
+          log_warn("cannot release alert claim",
+                   {{"alert_id", due.value()[j].id}, {"detail", released.error().describe()}});
+        }
+      }
+    };
+    for (std::size_t i = 0; i < due.value().size(); ++i) {
+      const store::AlertRecord& alert = due.value()[i];
+      if (stop_requested.load(std::memory_order_relaxed)) {
+        release_claims_from(i);
+        break;
+      }
       const AlertChannelConfig* channel = config->find_channel(alert.channel_id);
       if (channel == nullptr) {
         const Status updated = options.alert_repo->record_attempt(
@@ -442,6 +458,18 @@ struct AlertDispatcher::Impl {
       const store::EventRecord& event = fetched.value().value();
       const AlertSendOutcome outcome =
           send_alert(make_context(*channel), alert, event);
+      if (stop_requested.load(std::memory_order_relaxed) &&
+          outcome.kind != AlertSendOutcome::Kind::sent) {
+        // Shutdown aborted the in-flight request (or asked us to stop):
+        // release claims without consuming an attempt or scheduling backoff.
+        const Status released = options.alert_repo->release_claim(alert.id, now_utc_text);
+        if (!released) {
+          log_warn("cannot release alert claim",
+                   {{"alert_id", alert.id}, {"detail", released.error().describe()}});
+        }
+        release_claims_from(i + 1);
+        break;
+      }
       ++attempted;
       if (channel->type == ChannelType::telegram) {
         telegram_next_mono_ms.store(now_mono() + kTelegramMinIntervalMs,
@@ -503,6 +531,7 @@ core::Status AlertDispatcher::start() {
       return Status::success();
     }
     s.stopping = false;
+    s.stop_requested.store(false, std::memory_order_relaxed);
     s.wake_pending = false;
     s.started = true;
   }
@@ -523,7 +552,11 @@ void AlertDispatcher::stop() {
       return;
     }
     s.stopping = true;
+    s.stop_requested.store(true, std::memory_order_relaxed);
     s.started = false;
+  }
+  if (s.options.http_client) {
+    s.options.http_client->request_stop();
   }
   s.cv.notify_all();
   if (s.thread.joinable()) {

@@ -97,6 +97,24 @@ TEST(SystemEventRepoTest, InsertsAndListsMostRecentFirst) {
   EXPECT_EQ(all.value()[2].ts_utc, "2026-12-20T21:00:00.000Z");
 }
 
+TEST(SystemEventRepoTest, PurgesEventsOlderThanCutoff) {
+  TempDbPath db_path("system_events_purge");
+  Database db = open_migrated(db_path);
+  SystemEventRepo repo(db);
+  ASSERT_TRUE(repo.insert(make_record("2025-01-01T00:00:00.000Z", "info", "old_a")).ok());
+  ASSERT_TRUE(repo.insert(make_record("2025-05-31T23:59:59.000Z", "warn", "old_b")).ok());
+  ASSERT_TRUE(repo.insert(make_record("2025-06-01T00:00:00.000Z", "info", "keep")).ok());
+
+  const auto purged = repo.purge_older_than("2025-06-01T00:00:00.000Z");
+  ASSERT_TRUE(purged.ok()) << purged.error().describe();
+  EXPECT_EQ(purged.value(), 2);
+  const auto remaining = repo.list_recent(10);
+  ASSERT_TRUE(remaining.ok());
+  ASSERT_EQ(remaining.value().size(), 1U);
+  EXPECT_EQ(remaining.value()[0].code, "keep");
+  EXPECT_EQ(repo.purge_older_than("2025-01-01T00:00:00.000Z").value(), 0);
+}
+
 TEST(SystemEventRepoTest, ValidatesInputAndClosedDatabase) {
   TempDbPath db_path("system_events_invalid");
   Database db = open_migrated(db_path);
@@ -112,4 +130,5 @@ TEST(SystemEventRepoTest, ValidatesInputAndClosedDatabase) {
   EXPECT_EQ(closed_repo.insert(make_record("t", "info", "code")).error().code,
             ErrorCode::db_error);
   EXPECT_EQ(closed_repo.list_recent().error().code, ErrorCode::db_error);
+  EXPECT_EQ(closed_repo.purge_older_than("t").error().code, ErrorCode::db_error);
 }

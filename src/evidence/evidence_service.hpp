@@ -88,6 +88,9 @@ struct EvidenceServiceOptions {
   // Periodic retention/watermark maintenance on the clip worker thread.
   bool background_maintenance = true;
   int maintenance_interval_ms = 60000;
+  // Bounded shutdown grace for draining queued clips before cancelling the
+  // active encode and abandoning remaining queued clips.
+  int shutdown_grace_ms = 5000;
   // Injectable disk usage ratio in [0,1] for tests; empty queries the OS.
   std::function<double(const std::filesystem::path&)> disk_usage_ratio;
   // Invoked after a clip has been finalized with clip_status='ready'

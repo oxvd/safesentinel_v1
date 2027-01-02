@@ -198,7 +198,7 @@ TEST(MotionGateTest, ActiveZoneScopeRestrictsMotionToZones) {
   EXPECT_GT(decision.changed_ratio, 0.05);
 }
 
-TEST(MotionGateTest, EmptyZoneScopeNeverTriggersMotionButHeartbeatRuns) {
+TEST(MotionGateTest, EmptyZoneScopeFallsBackToFullFrameMotion) {
   MotionGateOptions options = fast_options();
   options.scope_all = false;
   MotionGate gate(options, {});
@@ -207,12 +207,39 @@ TEST(MotionGateTest, EmptyZoneScopeNeverTriggersMotionButHeartbeatRuns) {
   EXPECT_EQ(gate.evaluate(dark, 0).reason, GateReason::warm_start);
 
   GateDecision decision = gate.evaluate(moved, 100);
-  EXPECT_FALSE(decision.run_detector);
-  EXPECT_DOUBLE_EQ(decision.changed_ratio, 0.0);
+  EXPECT_TRUE(decision.run_detector);
+  EXPECT_EQ(decision.reason, GateReason::motion);
+  EXPECT_GT(decision.changed_ratio, 0.05);
 
-  decision = gate.evaluate(moved, 1000);
+  decision = gate.evaluate(dark, 1000);
+  EXPECT_TRUE(decision.run_detector);
+  EXPECT_EQ(decision.reason, GateReason::active_hold);
+  decision = gate.evaluate(dark, 3000);
   EXPECT_TRUE(decision.run_detector);
   EXPECT_EQ(decision.reason, GateReason::heartbeat);
+}
+
+TEST(MotionGateTest, MixedLightingChangeUsesAbsoluteMeanDelta) {
+  MotionGateOptions options = fast_options();
+  options.lighting_change_ratio = 0.30;
+  MotionGate gate(options);
+  ASSERT_EQ(gate.evaluate(flat(100), 0).reason, GateReason::warm_start);
+
+  // Left half +100, right half -100: signed mean is ~0 (would cancel), mean
+  // absolute delta is ~100/255 = 0.392 > 0.30.
+  cv::Mat mixed(180, 320, CV_8UC3, cv::Scalar(0, 0, 0));
+  mixed.colRange(0, 160).setTo(cv::Scalar(200, 200, 200));
+  mixed.colRange(160, 320).setTo(cv::Scalar(0, 0, 0));
+  const GateDecision decision = gate.evaluate(mixed, 100);
+  EXPECT_TRUE(decision.lighting_change);
+  EXPECT_FALSE(decision.run_detector);
+  EXPECT_EQ(decision.reason, GateReason::lighting_change);
+  EXPECT_EQ(gate.lighting_events(), 1U);
+
+  // Background refreshed to the mixed frame: no repeated event.
+  const GateDecision repeat = gate.evaluate(mixed, 200);
+  EXPECT_FALSE(repeat.lighting_change);
+  EXPECT_EQ(gate.lighting_events(), 1U);
 }
 
 TEST(MotionGateTest, MorphologyOpenRemovesSpeckle) {

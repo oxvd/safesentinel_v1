@@ -3,8 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <condition_variable>
+#include <mutex>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -264,6 +267,48 @@ class AlwaysFailEncoder final : public ClipEncoder {
 
  private:
   std::shared_ptr<int> attempts_;
+};
+
+class SlowCancelableEncoder final : public ClipEncoder {
+ public:
+  [[nodiscard]] std::string_view codec_name() const noexcept override { return "slow"; }
+  void request_stop() override {
+    cancel_.store(true);
+    cv_.notify_all();
+  }
+  bool wait_entered() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return entered_; });
+  }
+  [[nodiscard]] sentinel::core::Result<std::filesystem::path> encode(
+      const ClipEncodeRequest& request) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      entered_ = true;
+    }
+    cv_.notify_all();
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, std::chrono::seconds(5), [this] { return cancel_.load(); });
+    if (cancel_.load()) {
+      return sentinel::core::Result<std::filesystem::path>::failure(
+          ErrorCode::cancelled, "cancelled by shutdown", "test");
+    }
+    const std::string stub = "stub";
+    const Status written = sentinel::evidence::write_file_atomic(
+        request.output_path,
+        std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(stub.data()),
+                                       stub.size()));
+    if (!written) {
+      return written.error();
+    }
+    return request.output_path;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool entered_ = false;
+  std::atomic<bool> cancel_{false};
 };
 
 class StubClipEncoder final : public ClipEncoder {
@@ -589,6 +634,35 @@ TEST_F(EvidenceServiceTest, TickFinalizesSessionWithoutMoreFrames) {
   EXPECT_EQ(info.frames, 3);  // 2 pre-roll + 1 post-roll
 }
 
+TEST_F(EvidenceServiceTest, StopCancelsSlowClipEncodeAfterGracePeriod) {
+  auto slow = std::make_unique<SlowCancelableEncoder>();
+  SlowCancelableEncoder* slow_ptr = slow.get();
+  auto options = base_options();
+  options.shutdown_grace_ms = 100;
+  options.encoders.push_back(std::move(slow));
+  service_ = std::make_unique<EvidenceService>(std::move(options));
+  service_->configure_camera(camera_context());
+  ASSERT_TRUE(service_->start().ok());
+
+  offer(0, kBase - 200, 1, true);
+  service_->flush();
+  ASSERT_TRUE(event_repo_->insert(make_event("evt_slow", "cam_1", "2026-01-01T00:00:00.000Z")).ok());
+  ASSERT_TRUE(begin("evt_slow", kBase).ok());
+  service_->tick(kBase + 100'000);  // finalize and enqueue the clip
+  ASSERT_TRUE(slow_ptr->wait_entered());
+
+  const auto started = std::chrono::steady_clock::now();
+  service_->stop();
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+  EXPECT_LT(elapsed_ms, 1500);
+  service_.reset();
+  auto fetched = event_repo_->get("evt_slow");
+  ASSERT_TRUE(fetched.ok() && fetched.value().has_value());
+  EXPECT_EQ(fetched.value()->clip_status, "failed");
+}
+
 TEST_F(EvidenceServiceTest, DiskPressureAtConfirmationSkipsClipButKeepsSnapshot) {
   auto options = base_options();
   options.disk_usage_ratio = [](const std::filesystem::path&) { return 0.95; };
@@ -891,6 +965,70 @@ TEST_F(EvidenceServiceTest, RetentionPurgeDeletesOldEvidenceAndNullsPaths) {
   EXPECT_TRUE(std::filesystem::exists(data_dir_ / "clips" / "2026/01/01/evt_recent.mp4"));
   EXPECT_EQ(metrics_.counter("evidence_purged_clips"), 1);
   EXPECT_EQ(metrics_.counter("evidence_purged_snapshots"), 1);
+}
+
+TEST_F(EvidenceServiceTest, RetentionPurgeKeepsUnremovablePathForRetry) {
+  auto options = base_options();
+  service_ = std::make_unique<EvidenceService>(std::move(options));
+
+  const std::string started_utc = "2025-12-01T00:00:00.000Z";
+  ASSERT_TRUE(event_repo_->insert(make_event("evt_stuck", "cam_1", started_utc)).ok());
+  const std::string snap_rel = "snapshots/2026/01/01/evt_stuck.jpg";
+  const std::string clip_rel = "clips/2026/01/01/evt_stuck.mp4";
+  ASSERT_TRUE(event_repo_->set_snapshot_path("evt_stuck", snap_rel, started_utc).ok());
+  ASSERT_TRUE(event_repo_->set_clip_result("evt_stuck", "ready", clip_rel, started_utc).ok());
+  std::filesystem::create_directories(data_dir_ / std::filesystem::path(clip_rel).parent_path());
+  std::ofstream(data_dir_ / clip_rel) << "clip";
+  // A non-empty directory at the snapshot path cannot be removed by
+  // std::filesystem::remove, simulating a persistent deletion failure.
+  const std::filesystem::path stuck_dir = data_dir_ / snap_rel;
+  std::filesystem::create_directories(stuck_dir);
+  std::ofstream(stuck_dir / "child") << "locked";
+
+  service_->run_maintenance(kBase + 59 * kDayMs);
+
+  auto stuck = event_repo_->get("evt_stuck");
+  ASSERT_TRUE(stuck.ok() && stuck.value().has_value());
+  EXPECT_EQ(stuck.value()->snapshot_path, snap_rel);  // retained for retry
+  EXPECT_FALSE(stuck.value()->clip_path.has_value());  // removed clip cleared
+  EXPECT_TRUE(std::filesystem::exists(stuck_dir / "child"));
+  EXPECT_EQ(metrics_.counter("evidence_purged_clips"), 1);
+  EXPECT_EQ(metrics_.counter("evidence_purged_snapshots"), 0);
+
+  // Once the obstruction is removed, the next maintenance pass clears it.
+  std::filesystem::remove_all(stuck_dir);
+  service_->run_maintenance(kBase + 59 * kDayMs + 1);
+  stuck = event_repo_->get("evt_stuck");
+  ASSERT_TRUE(stuck.ok() && stuck.value().has_value());
+  EXPECT_FALSE(stuck.value()->snapshot_path.has_value());
+  EXPECT_EQ(metrics_.counter("evidence_purged_snapshots"), 0);  // was already absent
+}
+
+TEST_F(EvidenceServiceTest, DiskPressureKeepsPathWhenClipRemovalFails) {
+  const std::string started_utc = "2026-01-01T00:00:00.000Z";
+  ASSERT_TRUE(event_repo_->insert(make_event("evt_stuck", "cam_1", started_utc)).ok());
+  const std::string clip_rel = "clips/2026/01/01/evt_stuck.mp4";
+  ASSERT_TRUE(event_repo_->set_clip_result("evt_stuck", "ready", clip_rel, started_utc).ok());
+  const std::filesystem::path stuck_dir = data_dir_ / clip_rel;
+  std::filesystem::create_directories(stuck_dir);
+  std::ofstream(stuck_dir / "child") << "locked";
+
+  auto options = base_options();
+  options.disk_usage_ratio = [](const std::filesystem::path&) { return 0.95; };
+  service_ = std::make_unique<EvidenceService>(std::move(options));
+  service_->run_maintenance(kBase);
+
+  auto stuck = event_repo_->get("evt_stuck");
+  ASSERT_TRUE(stuck.ok() && stuck.value().has_value());
+  EXPECT_EQ(stuck.value()->clip_path, clip_rel);
+  EXPECT_TRUE(std::filesystem::exists(stuck_dir / "child"));
+  EXPECT_EQ(metrics_.counter("evidence_purged_clips"), 0);
+
+  std::filesystem::remove_all(stuck_dir);
+  service_->run_maintenance(kBase + 1);
+  stuck = event_repo_->get("evt_stuck");
+  ASSERT_TRUE(stuck.ok() && stuck.value().has_value());
+  EXPECT_FALSE(stuck.value()->clip_path.has_value());
 }
 
 TEST_F(EvidenceServiceTest, DiskWatermarkPurgesOldestLowSeverityClipsFirst) {

@@ -1,6 +1,7 @@
 #include "alert/http_client.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
@@ -174,10 +175,25 @@ std::size_t curl_header_callback(char* data, std::size_t size, std::size_t count
   return total;
 }
 
+struct CurlProgressContext {
+  const std::atomic<bool>* cancel = nullptr;
+};
+
+int curl_progress_callback(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  const auto* context = static_cast<const CurlProgressContext*>(userdata);
+  return (context != nullptr && context->cancel != nullptr &&
+          context->cancel->load(std::memory_order_relaxed))
+             ? 1
+             : 0;
+}
+
 class CurlHttpClient final : public IHttpClient {
  public:
+  void request_stop() override { cancel_requested_.store(true, std::memory_order_relaxed); }
+
   HttpResponse send(const HttpRequest& request) override {
     HttpResponse response;
+    cancel_requested_.store(false, std::memory_order_relaxed);
     std::unique_ptr<CURL, CurlHandleDeleter> curl(curl_easy_init());
     if (!curl) {
       response.error = "curl_easy_init failed";
@@ -222,6 +238,10 @@ class CurlHttpClient final : public IHttpClient {
     curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "SafeSentinel/0.1");
+    CurlProgressContext progress{&cancel_requested_};
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, &curl_progress_callback);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &progress);
 
     const CURLcode code = curl_easy_perform(curl.get());
     if (code != CURLE_OK) {
@@ -234,6 +254,9 @@ class CurlHttpClient final : public IHttpClient {
     response.transport_ok = true;
     return response;
   }
+
+ private:
+  std::atomic<bool> cancel_requested_{false};
 };
 
 #else
@@ -286,8 +309,11 @@ std::string winhttp_failure(const char* operation) {
 
 class WinHttpClient final : public IHttpClient {
  public:
+  void request_stop() override { cancel_requested_.store(true, std::memory_order_relaxed); }
+
   HttpResponse send(const HttpRequest& request) override {
     HttpResponse response;
+    cancel_requested_.store(false, std::memory_order_relaxed);
     const ParsedUrl url = parse_url(request.url);
     if (!url.valid) {
       response.error = "invalid URL";
@@ -332,13 +358,25 @@ class WinHttpClient final : public IHttpClient {
     const DWORD body_length = static_cast<DWORD>(request.body.size());
     LPVOID body_pointer = request.body.empty() ? WINHTTP_NO_REQUEST_DATA
                                                : const_cast<char*>(request.body.data());
+    if (cancel_requested_.load(std::memory_order_relaxed)) {
+      response.error = "cancelled";
+      return response;
+    }
     if (!WinHttpSendRequest(req.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0, body_pointer,
                             body_length, body_length, 0)) {
-      response.error = winhttp_failure("WinHttpSendRequest");
+      response.error = cancel_requested_.load(std::memory_order_relaxed)
+                           ? "cancelled"
+                           : winhttp_failure("WinHttpSendRequest");
+      return response;
+    }
+    if (cancel_requested_.load(std::memory_order_relaxed)) {
+      response.error = "cancelled";
       return response;
     }
     if (!WinHttpReceiveResponse(req.handle, nullptr)) {
-      response.error = winhttp_failure("WinHttpReceiveResponse");
+      response.error = cancel_requested_.load(std::memory_order_relaxed)
+                           ? "cancelled"
+                           : winhttp_failure("WinHttpReceiveResponse");
       return response;
     }
 
@@ -362,10 +400,16 @@ class WinHttpClient final : public IHttpClient {
     }
 
     for (;;) {
+      if (cancel_requested_.load(std::memory_order_relaxed)) {
+        response.error = "cancelled";
+        return response;
+      }
       char buffer[16384];
       DWORD read = 0;
       if (!WinHttpReadData(req.handle, buffer, static_cast<DWORD>(sizeof(buffer)), &read)) {
-        response.error = winhttp_failure("WinHttpReadData");
+        response.error = cancel_requested_.load(std::memory_order_relaxed)
+                             ? "cancelled"
+                             : winhttp_failure("WinHttpReadData");
         return response;
       }
       if (read == 0) {
@@ -380,6 +424,9 @@ class WinHttpClient final : public IHttpClient {
     response.transport_ok = true;
     return response;
   }
+
+ private:
+  std::atomic<bool> cancel_requested_{false};
 };
 
 #endif

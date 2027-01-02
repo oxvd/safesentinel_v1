@@ -322,3 +322,151 @@ TEST(RuleConfigTest, ParsesHomographyAndRejectsDegenerateOrInvalidRules) {
   ASSERT_FALSE(missing_camera.ok());
   EXPECT_EQ(missing_camera.error().code, ErrorCode::invalid_argument);
 }
+
+TEST(RuleConfigTest, RejectsOutOfRangeNumericParameters) {
+  const auto expect_invalid = [](const std::string& rule_text,
+                                 const std::string& expected_fragment) {
+    json document = minimal_document();
+    document["cameras"][0]["rules"] = json::array({rule_json(rule_text)});
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok()) << rule_text;
+    EXPECT_EQ(parsed.error().code, ErrorCode::invalid_argument) << rule_text;
+    EXPECT_NE(parsed.error().describe().find(expected_fragment), std::string::npos)
+        << parsed.error().describe();
+  };
+  expect_invalid(R"({
+    "id": "r1", "name": "P", "type": "zone_presence", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {"min_dwell_seconds": -1}
+  })", "out of range");
+  expect_invalid(R"({
+    "id": "r2", "name": "L", "type": "loitering", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {"max_radius_norm": 0}
+  })", "out of range");
+  expect_invalid(R"({
+    "id": "r3", "name": "S", "type": "stationary", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["truck"],
+    "params": {"min_speed_samples": 0}
+  })", "out of range");
+  expect_invalid(R"({
+    "id": "r4", "name": "W", "type": "wrong_direction", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["car"],
+    "params": {"tolerance_deg": 181}
+  })", "out of range");
+  expect_invalid(R"({
+    "id": "r5", "name": "C", "type": "crowding", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {"max_count": 200000}
+  })", "out of range");
+  expect_invalid(R"({
+    "id": "r6", "name": "B", "type": "baseline_anomaly", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {"metric": "count", "z_threshold": 1.5}
+  })", "out of range");
+  expect_invalid(R"({
+    "id": "r7", "name": "P", "type": "zone_presence", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {}, "min_score": 1.5
+  })", "min_score");
+  expect_invalid(R"({
+    "id": "r8", "name": "P", "type": "zone_presence", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {}, "escalate_after_seconds": 0.5
+  })", "escalate_after_seconds");
+  expect_invalid(R"({
+    "id": "r9", "name": "P", "type": "zone_presence", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {}, "persistence": {"min_hits": 0}
+  })", "persistence.min_hits");
+  expect_invalid(R"({
+    "id": "r10", "name": "P", "type": "zone_presence", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {}, "persistence": {"window_seconds": 0}
+  })", "window_seconds");
+  expect_invalid(R"({
+    "id": "r11", "name": "P", "type": "zone_presence", "severity": "low",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {}, "cooldown": {"seconds": -1}
+  })", "cooldown.seconds");
+  expect_invalid(R"({
+    "id": "gate", "name": "G", "type": "line_crossing", "severity": "low",
+    "target_classes": ["person"],
+    "params": {"line": {"a": [0.5, 0.5], "b": [0.5, 0.5]}}
+  })", "endpoints must differ");
+  expect_invalid(R"({
+    "id": "gate2", "name": "G", "type": "line_crossing", "severity": "low",
+    "target_classes": ["person"],
+    "params": {"line": {"a": [0.5, 0.2], "b": [1.2, 0.8]}}
+  })", "normalized");
+  expect_invalid(R"({
+    "id": "near", "name": "N", "type": "proximity", "severity": "high",
+    "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "params": {"paired_classes": []}
+  })", "class_b");
+}
+
+TEST(RuleConfigTest, RejectsInvalidPolygonsUnknownZonesAndMalformedStructures) {
+  // Unknown zone reference.
+  {
+    json document = minimal_document();
+    document["cameras"][0]["rules"] = json::array({rule_json(R"({
+      "id": "r1", "name": "P", "type": "zone_presence", "severity": "low",
+      "zones": ["missing_zone"], "target_classes": ["person"], "params": {}
+    })")});
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok());
+    EXPECT_NE(parsed.error().message.find("unknown zone"), std::string::npos);
+  }
+  // Empty, zero-area, malformed, and non-array zone polygons.
+  const auto expect_zone_error = [](const json& zone, const std::string& fragment) {
+    json document = minimal_document();
+    document["cameras"][0]["zones"] = json::array({zone});
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok());
+    EXPECT_EQ(parsed.error().code, ErrorCode::invalid_argument);
+    EXPECT_NE(parsed.error().describe().find(fragment), std::string::npos)
+        << parsed.error().describe();
+  };
+  expect_zone_error(rule_json(R"({"id": "z1", "polygon": []})"), "at least 3");
+  expect_zone_error(rule_json(R"({"id": "z2", "polygon": [[0,0],[0.5,0.5],[1,1]]})"),
+                    "zero area");
+  expect_zone_error(rule_json(R"({"id": "z3", "polygon": [[0,0],["x",0],[1,1]]})"),
+                    "number pair");
+  expect_zone_error(rule_json(R"({"id": "z4", "polygon": [[0,0],[2,0],[0,1]]})"),
+                    "normalized");
+  expect_zone_error(
+      rule_json(R"({"id": "z5", "polygon": [[0,0],[1,0],[0,1]], "direction": {"from": [0,0]}})"),
+      "direction");
+  {
+    json document = minimal_document();
+    document["cameras"][0]["zones"] = "not-an-array";
+    EXPECT_EQ(parse_camera_rules(document, "yard_cam_04").error().code,
+              ErrorCode::invalid_argument);
+  }
+  // Malformed structures return typed errors instead of throwing.
+  {
+    json document = minimal_document();
+    document["cameras"][0]["rules"] = "not-an-array";
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok());
+    EXPECT_EQ(parsed.error().code, ErrorCode::invalid_argument);
+  }
+  {
+    json document = minimal_document();
+    document["cameras"][0]["rules"] = json::array({json::array({1, 2})});
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok());
+    EXPECT_EQ(parsed.error().code, ErrorCode::invalid_argument);
+  }
+  {
+    json document = minimal_document();
+    document["cameras"][0]["rules"] = json::array({rule_json(R"({
+      "id": "r1", "type": "zone_presence", "zones": ["loading_bay_2"],
+      "params": []
+    })")});
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok());
+    EXPECT_NE(parsed.error().message.find("params"), std::string::npos);
+  }
+}

@@ -1,12 +1,18 @@
 #include "store/sqlite.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <sqlite3.h>
+
+#include "core/atomic_file.hpp"
+#include "core/crypto.hpp"
 
 namespace sentinel::store {
 namespace {
@@ -482,8 +488,8 @@ Status Database::backup_to(const std::filesystem::path& destination) const {
   if (destination.empty()) {
     return Status::error(ErrorCode::invalid_argument, "backup destination is empty", "backup_to");
   }
-  std::error_code ec;
   const std::filesystem::path parent = destination.parent_path();
+  std::error_code ec;
   if (!parent.empty()) {
     std::filesystem::create_directories(parent, ec);
     if (ec) {
@@ -491,13 +497,34 @@ Status Database::backup_to(const std::filesystem::path& destination) const {
                            "cannot create backup directory: " + ec.message(), "backup_to");
     }
   }
+  const std::filesystem::path directory = parent.empty() ? std::filesystem::path(".") : parent;
+  const auto random = core::crypto::random_hex(8);
+  static std::atomic<std::uint64_t> fallback_counter{0};
+  const std::string suffix =
+      random ? random.value()
+             : std::to_string(static_cast<unsigned long long>(
+                   std::chrono::steady_clock::now().time_since_epoch().count())) +
+                   "_" + std::to_string(fallback_counter.fetch_add(1));
+  const std::filesystem::path temp_path =
+      directory / ("." + destination.filename().string() + ".tmp." + suffix);
+  const auto cleanup_temp = [&temp_path]() {
+    std::error_code ignored;
+    std::filesystem::remove(temp_path, ignored);
+  };
+  // Create the temp file owner-only (0600 POSIX / protected owner DACL
+  // Windows) before SQLite writes any data into it.
+  const Status created = core::write_file_atomic(temp_path, {}, /*owner_only=*/true);
+  if (!created) {
+    return Status::error(created.error().code, created.error().message, "backup_to");
+  }
   sqlite3* dest = nullptr;
-  const int open_rc = sqlite3_open(destination.string().c_str(), &dest);
+  const int open_rc = sqlite3_open(temp_path.string().c_str(), &dest);
   if (open_rc != SQLITE_OK) {
     const std::string message = dest != nullptr ? sqlite_message(dest) : sqlite3_errstr(open_rc);
     if (dest != nullptr) {
       sqlite3_close(dest);
     }
+    cleanup_temp();
     return Status::error(ErrorCode::db_error, "cannot open backup destination: " + message,
                          "backup_to");
   }
@@ -505,21 +532,32 @@ Status Database::backup_to(const std::filesystem::path& destination) const {
   if (backup == nullptr) {
     const std::string message = sqlite_message(dest);
     sqlite3_close(dest);
+    cleanup_temp();
     return Status::error(ErrorCode::db_error, "cannot start backup: " + message, "backup_to");
   }
-  int rc = sqlite3_backup_step(backup, -1);
-  if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
-    (void)sqlite3_sleep(250);
+  int rc = SQLITE_OK;
+  for (int attempt = 0; attempt < 5; ++attempt) {
     rc = sqlite3_backup_step(backup, -1);
+    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+      (void)sqlite3_sleep(50 * (attempt + 1));
+      continue;
+    }
+    break;
   }
   const int finish_rc = sqlite3_backup_finish(backup);
   const std::string dest_message = sqlite_message(dest);
   sqlite3_close(dest);
   if (rc != SQLITE_DONE || finish_rc != SQLITE_OK) {
+    cleanup_temp();
     return Status::error(ErrorCode::db_error,
                          "backup failed: " +
                              (dest_message.empty() ? std::string(sqlite3_errstr(rc)) : dest_message),
                          "backup_to");
+  }
+  const Status replaced = core::replace_file_atomic(temp_path, destination);
+  if (!replaced) {
+    cleanup_temp();
+    return Status::error(replaced.error().code, replaced.error().message, "backup_to");
   }
   return Status::success();
 }

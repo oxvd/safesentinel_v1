@@ -21,7 +21,9 @@ using MetricLabels = std::map<std::string, std::string>;
 // window; count/sum/min/max cover the full lifetime of the series.
 class MetricsRegistry {
  public:
-  static constexpr std::size_t kDefaultMaxSamples = 4096;
+  static constexpr std::size_t kDefaultMaxSamples = 1024;
+  static constexpr std::size_t kMaxHistogramSamples = 4096;
+  static constexpr std::size_t kDefaultMaxSeries = 4096;
 
   struct HistogramSummary {
     std::uint64_t count = 0;
@@ -33,7 +35,8 @@ class MetricsRegistry {
     double p99 = 0.0;
   };
 
-  explicit MetricsRegistry(std::size_t max_samples_per_histogram = kDefaultMaxSamples);
+  explicit MetricsRegistry(std::size_t max_samples_per_histogram = kDefaultMaxSamples,
+                           std::size_t max_series = kDefaultMaxSeries);
 
   void increment(std::string_view name, std::int64_t delta = 1);
   void increment(std::string_view name, const MetricLabels& labels, std::int64_t delta = 1);
@@ -54,9 +57,16 @@ class MetricsRegistry {
   [[nodiscard]] nlohmann::ordered_json snapshot_json() const;
   void reset();
 
+  // Series dropped because the configured cardinality cap was reached.
+  [[nodiscard]] std::uint64_t dropped_series_count() const;
+
+  // Label keys and values are escaped (\ , = { } " and control bytes) so
+  // distinct label sets can never synthesize the same series key.
   static std::string series_key(std::string_view name, const MetricLabels& labels);
 
  private:
+  [[nodiscard]] std::size_t total_series_locked() const noexcept;
+
   struct Histogram {
     std::vector<double> samples;
     std::size_t next = 0;
@@ -68,6 +78,8 @@ class MetricsRegistry {
 
   mutable std::mutex mutex_;
   std::size_t max_samples_;
+  std::size_t max_series_;
+  std::uint64_t dropped_series_ = 0;
   std::map<std::string, std::int64_t> counters_;
   std::map<std::string, double> gauges_;
   std::map<std::string, Histogram> histograms_;

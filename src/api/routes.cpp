@@ -31,6 +31,7 @@
 #include "api/preview_hub.hpp"
 #include "api/zip_archive.hpp"
 #include "baseline/baseline_service.hpp"
+#include "core/atomic_file.hpp"
 #include "core/config.hpp"
 #include "core/logging.hpp"
 #include "core/metrics.hpp"
@@ -57,6 +58,35 @@ using nlohmann::json;
 constexpr const char* kJsonContentType = "application/json; charset=utf-8";
 constexpr const char* kSessionCookie = "safe_sentinel_session";
 constexpr const char* kCsrfCookie = "safe_sentinel_csrf";
+constexpr std::size_t kBackupRetentionCount = 20;
+
+void prune_backup_archives(const std::filesystem::path& backup_dir, std::size_t keep) {
+  if (keep == 0) {
+    return;
+  }
+  std::error_code ec;
+  std::vector<std::filesystem::path> archives;
+  std::filesystem::directory_iterator it(backup_dir, ec);
+  const std::filesystem::directory_iterator end;
+  while (!ec && it != end) {
+    const std::filesystem::path path = it->path();
+    std::error_code entry_ec;
+    if (it->is_regular_file(entry_ec) && !entry_ec && path.extension() == ".zip" &&
+        path.filename().string().rfind("sentinel-", 0) == 0) {
+      archives.push_back(path);
+    }
+    it.increment(ec);
+  }
+  if (archives.size() <= keep) {
+    return;
+  }
+  std::sort(archives.begin(), archives.end());
+  const std::size_t remove_count = archives.size() - keep;
+  for (std::size_t i = 0; i < remove_count; ++i) {
+    std::error_code remove_ec;
+    std::filesystem::remove(archives[i], remove_ec);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Response helpers
@@ -1418,6 +1448,10 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
                  return;
                }
                PreviewHub* hub = ctx.previews;
+               if (!hub->try_acquire_live_stream()) {
+                 set_error(res, 503, "service_unavailable", "live stream capacity reached");
+                 return;
+               }
                hub->add_live_viewer(camera_id);
                auto last_seq = std::make_shared<std::uint64_t>(0);
                res.status = 200;
@@ -1443,7 +1477,10 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
                      }
                      return sink.write("\r\n", 2);
                    },
-                   [hub, camera_id](bool) { hub->remove_live_viewer(camera_id); });
+                   [hub, camera_id](bool) {
+                     hub->remove_live_viewer(camera_id);
+                     hub->release_live_stream();
+                   });
              });
 
   // One HTTP connection multiplexes live frames for every camera on the
@@ -1489,6 +1526,10 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
       return;
     }
     PreviewHub* hub = ctx.previews;
+    if (!hub->try_acquire_live_stream()) {
+      set_error(res, 503, "service_unavailable", "live stream capacity reached");
+      return;
+    }
     for (const std::string& id : camera_ids) {
       hub->add_live_viewer(id);
     }
@@ -1503,14 +1544,20 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
     res.set_chunked_content_provider(
         "multipart/x-mixed-replace; boundary=ssframe",
         [hub, camera_ids, last_seq](std::size_t, httplib::DataSink& sink) {
-          bool wrote = false;
-          for (const std::string& camera_id : camera_ids) {
-            LiveFrame frame;
-            std::uint64_t& last = (*last_seq)[camera_id];
-            if (!hub->live_frame_after(camera_id, last, frame)) {
-              continue;
+          std::vector<std::pair<std::string, LiveFrame>> frames;
+          if (!hub->wait_live_any(camera_ids, *last_seq, 1000, frames)) {
+            return false;  // hub shutdown
+          }
+          if (frames.empty()) {
+            for (const std::string& camera_id : camera_ids) {
+              if (hub->live_viewers(camera_id) > 0) {
+                return true;  // idle wait timed out; keep connection alive
+              }
             }
-            last = frame.seq;
+            return false;
+          }
+          for (auto& [camera_id, frame] : frames) {
+            (*last_seq)[camera_id] = frame.seq;
             const std::string header =
                 "--ssframe\r\nContent-Type: image/jpeg\r\nContent-Length: " +
                 std::to_string(frame.jpeg.size()) +
@@ -1521,13 +1568,6 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
                 !sink.write("\r\n", 2)) {
               return false;
             }
-            wrote = true;
-          }
-          if (!wrote) {
-            if (hub->live_viewers(camera_ids.front()) == 0) {
-              return false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
           }
           return true;
         },
@@ -1535,6 +1575,7 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
           for (const std::string& id : camera_ids) {
             hub->remove_live_viewer(id);
           }
+          hub->release_live_stream();
         });
   });
 
@@ -2524,6 +2565,9 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
       fail("cannot create backup staging directory");
       return;
     }
+    std::filesystem::permissions(temp_dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    ec.clear();
     const std::filesystem::path db_backup = temp_dir / "sentinel.db";
     const core::Status backed_up = ctx.db->backup_to(db_backup);
     if (!backed_up) {
@@ -2557,13 +2601,13 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
     const std::string archive = build_zip(entries);
     const std::filesystem::path archive_path =
         ctx.data_dir / "backup" / ("sentinel-" + stamp + ".zip");
-    std::filesystem::create_directories(archive_path.parent_path(), ec);
-    {
-      std::ofstream stream(archive_path, std::ios::binary | std::ios::trunc);
-      if (stream) {
-        stream.write(archive.data(), static_cast<std::streamsize>(archive.size()));
-      }
+    const core::Status archive_written =
+        core::write_file_atomic(archive_path, archive, /*owner_only=*/true);
+    if (!archive_written) {
+      fail("cannot write backup archive: " + archive_written.error().message);
+      return;
     }
+    prune_backup_archives(archive_path.parent_path(), kBackupRetentionCount);
     std::filesystem::remove_all(temp_dir, ec);
     audit_action(ctx, context->user.username, "system.backup",
                  json{{"archive", archive_path.filename().string()}, {"bytes", archive.size()}},

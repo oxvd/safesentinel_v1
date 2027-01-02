@@ -17,7 +17,9 @@
 - **Web UI:** System & Backup -> **Create & download backup** (POST
   `/api/system/backup`, CSRF protected, audited as `system.backup`). The API
   returns a store-only ZIP and saves a copy under
-  `<data-dir>/backup/sentinel-<timestamp>.zip`.
+  `<data-dir>/backup/sentinel-<timestamp>.zip`. Saved archives are written
+  atomically with owner-only permissions and the newest 20 are retained
+  (older archives are pruned automatically).
 - The archive contains an online SQLite snapshot (consistent while the service
   runs), the redacted effective config, model manifest, and backup metadata
   (`version`, `schema_version`, `config_version`, timestamp). Secret values are

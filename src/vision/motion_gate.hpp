@@ -52,7 +52,9 @@ struct GateDecision {
 // Motion gate: decides whether the detector runs for a sampled analysis frame
 // (downscale, adaptive background, absdiff + threshold + 3x3 open, zone scope
 // mask, changed/blob ratios, active hold, heartbeat and lighting-change
-// suppression). One instance per camera; not thread-safe.
+// suppression). With scope "active_zones" and an empty zone union, the gate
+// explicitly falls back to full-frame scope rather than going blind. One
+// instance per camera; not thread-safe.
 class MotionGate {
  public:
   explicit MotionGate(MotionGateOptions options = {}, std::vector<geom::Polygon> zones = {});

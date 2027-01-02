@@ -84,6 +84,8 @@ class AuthRepo {
   // --- Audit log -----------------------------------------------------------
   Status insert_audit(const AuditRecord& record) const;
   Result<std::vector<AuditRecord>> list_audit(std::size_t limit = 100) const;
+  // Retention: deletes audit entries whose ts_utc is older than cutoff_utc.
+  Result<int> purge_audit_older_than(std::string_view cutoff_utc) const;
 
  private:
   Database* db_;

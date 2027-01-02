@@ -52,6 +52,27 @@ using core::ErrorCode;
 using core::Status;
 using nlohmann::json;
 
+// Removes an evidence file. Returns true when the path is absent afterwards
+// (removed now or already missing); returns false with `failure` set when the
+// file still exists (e.g. permission error or non-empty directory) so callers
+// keep the DB pointer for a later retry instead of orphaning the file.
+bool remove_evidence_file(const std::filesystem::path& path, bool& removed,
+                          std::error_code& failure) {
+  failure.clear();
+  std::error_code ec;
+  removed = std::filesystem::remove(path, ec);
+  if (ec) {
+    if (ec.default_error_condition() ==
+        std::make_error_code(std::errc::no_such_file_or_directory)) {
+      removed = false;
+      return true;
+    }
+    failure = ec;
+    return false;
+  }
+  return true;
+}
+
 constexpr std::int64_t kMsPerSecond = 1000;
 constexpr std::int64_t kMsPerDay = 86'400'000;
 constexpr double kBytesPerGb = 1024.0 * 1024.0 * 1024.0;
@@ -293,6 +314,9 @@ struct EvidenceService::Impl {
   bool stopping = false;
   bool frame_busy = false;
   bool clip_busy = false;
+  bool clip_finished = false;
+  std::int64_t shutdown_deadline_mono_ms = 0;
+  std::atomic<bool> abort_clip_encoding{false};
   std::thread frame_thread;
   std::thread clip_thread;
   std::deque<FrameJob> frame_queue;
@@ -564,10 +588,16 @@ struct EvidenceService::Impl {
     std::optional<std::filesystem::path> encoded_path;
     std::string codec_used;
     std::string last_error;
-    for (int attempt = 0; attempt < 2 && !encoded_path.has_value(); ++attempt) {
+    bool cancelled = false;
+    for (int attempt = 0; attempt < 2 && !encoded_path.has_value() && !cancelled; ++attempt) {
       for (const auto& encoder : encoders) {
         if (!encoder) {
           continue;
+        }
+        if (abort_clip_encoding.load()) {
+          cancelled = true;
+          last_error = "cancelled during shutdown";
+          break;
         }
         auto result = encoder->encode(request);
         if (result) {
@@ -576,6 +606,11 @@ struct EvidenceService::Impl {
           break;
         }
         last_error = result.error().describe();
+        if (abort_clip_encoding.load() ||
+            result.error().code == ErrorCode::cancelled) {
+          cancelled = true;
+          break;
+        }
         log_warn("clip encoder failed",
                  {{"event_id", job.event_id},
                   {"codec", std::string(encoder->codec_name())},
@@ -597,8 +632,13 @@ struct EvidenceService::Impl {
       if (options.metrics != nullptr) {
         options.metrics->increment("evidence_clip_failures", 1);
       }
-      log_error("clip assembly failed",
-                {{"event_id", job.event_id}, {"detail", last_error}});
+      if (cancelled) {
+        log_warn("clip assembly cancelled during shutdown",
+                 {{"event_id", job.event_id}, {"detail", last_error}});
+      } else {
+        log_error("clip assembly failed",
+                  {{"event_id", job.event_id}, {"detail", last_error}});
+      }
       return;
     }
 
@@ -633,16 +673,29 @@ struct EvidenceService::Impl {
 
   // --- Worker loops --------------------------------------------------------
 
+  void abandon_clips(std::vector<ClipJob>& jobs) {
+    for (ClipJob& job : jobs) {
+      remove_directory_best_effort(job.spool_dir);
+      mark_clip_status(job.event_id, "failed", std::nullopt);
+      if (options.metrics != nullptr) {
+        options.metrics->increment("evidence_clip_failures", 1);
+      }
+    }
+    if (!jobs.empty()) {
+      log_warn("abandoned queued clips during shutdown", {{"count", jobs.size()}});
+    }
+  }
+
   void frame_loop() {
     for (;;) {
       FrameJob job;
       {
         std::unique_lock<std::mutex> lock(mutex);
         frame_cv.wait(lock, [this] { return stopping || !frame_queue.empty(); });
+        if (stopping) {
+          break;
+        }
         if (frame_queue.empty()) {
-          if (stopping) {
-            break;
-          }
           continue;
         }
         job = std::move(frame_queue.front());
@@ -672,36 +725,56 @@ struct EvidenceService::Impl {
       ClipJob job;
       bool has_job = false;
       bool run_maintenance_now = false;
+      bool done = false;
+      std::vector<ClipJob> abandoned;
       {
         std::unique_lock<std::mutex> lock(mutex);
         if (clip_queue.empty()) {
           if (stopping) {
-            break;
-          }
-          if (options.background_maintenance) {
+            done = true;
+          } else if (options.background_maintenance) {
             clip_cv.wait_for(lock, std::chrono::milliseconds(500));
           } else {
             clip_cv.wait(lock, [this] { return stopping || !clip_queue.empty(); });
           }
-          if (clip_queue.empty() && stopping) {
-            break;
+        }
+        if (!done && stopping && clip_queue.empty()) {
+          done = true;
+        }
+        if (!done && stopping) {
+          const bool deadline_expired =
+              abort_clip_encoding.load() || options.shutdown_grace_ms <= 0 ||
+              core::mono_now_ms() >= shutdown_deadline_mono_ms;
+          if (deadline_expired) {
+            abort_clip_encoding.store(true);
+            abandoned.assign(std::make_move_iterator(clip_queue.begin()),
+                             std::make_move_iterator(clip_queue.end()));
+            clip_queue.clear();
+            if (options.metrics != nullptr) {
+              options.metrics->set_gauge("evidence_clips_pending", 0.0);
+            }
+            done = true;
           }
         }
         // Maintenance is time-driven, independent of clip load: a sustained
         // event stream must never starve retention or disk-pressure recovery.
-        if (!stopping && options.background_maintenance) {
+        if (!done && !stopping && options.background_maintenance) {
           const std::int64_t now = core::utc_now_ms();
           if (now - last_maintenance_ms >= options.maintenance_interval_ms) {
             last_maintenance_ms = now;
             run_maintenance_now = true;
           }
         }
-        if (!run_maintenance_now && !clip_queue.empty()) {
+        if (!done && !run_maintenance_now && !clip_queue.empty()) {
           job = std::move(clip_queue.front());
           clip_queue.pop_front();
           clip_busy = true;
           has_job = true;
         }
+      }
+      if (done) {
+        abandon_clips(abandoned);
+        break;
       }
       if (run_maintenance_now) {
         try {
@@ -732,9 +805,12 @@ struct EvidenceService::Impl {
         }
       }
     }
-    std::lock_guard<std::mutex> lock(mutex);
-    clip_busy = false;
-    idle_cv.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      clip_busy = false;
+      clip_finished = true;
+      idle_cv.notify_all();
+    }
   }
 
   // --- Public operations ---------------------------------------------------
@@ -822,6 +898,9 @@ struct EvidenceService::Impl {
       std::lock_guard<std::mutex> lock(mutex);
       stopping = false;
       started = true;
+      clip_finished = false;
+      abort_clip_encoding.store(false);
+      shutdown_deadline_mono_ms = 0;
       // Run the first maintenance pass on the first idle tick so a disk that
       // is already under pressure recovers before the first clip event.
       last_maintenance_ms = 0;
@@ -840,11 +919,17 @@ struct EvidenceService::Impl {
         return;
       }
       stopping = true;
+      abort_clip_encoding.store(false);
+      shutdown_deadline_mono_ms =
+          core::mono_now_ms() + std::max(0, options.shutdown_grace_ms);
       for (auto& [id, session] : sessions) {
         static_cast<void>(id);
         enqueue_clip_locked(session);
       }
       sessions.clear();
+      // Pending evidence frames are discarded on shutdown; clips are assembled
+      // from frames already spooled to disk.
+      frame_queue.clear();
       frame_cv.notify_all();
       clip_cv.notify_all();
     }
@@ -852,12 +937,36 @@ struct EvidenceService::Impl {
       frame_thread.join();
     }
     if (clip_thread.joinable()) {
+      bool cancel_encoders = false;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!clip_finished) {
+          idle_cv.wait_for(lock,
+                           std::chrono::milliseconds(std::max(0, options.shutdown_grace_ms)),
+                           [this] { return clip_finished; });
+        }
+        if (!clip_finished) {
+          abort_clip_encoding.store(true);
+          clip_cv.notify_all();
+          cancel_encoders = true;
+        }
+      }
+      if (cancel_encoders) {
+        for (auto& encoder : encoders) {
+          if (encoder) {
+            encoder->request_stop();
+          }
+        }
+      }
       clip_thread.join();
     }
     {
       std::lock_guard<std::mutex> lock(mutex);
       started = false;
       stopping = false;
+      clip_finished = false;
+      abort_clip_encoding.store(false);
+      shutdown_deadline_mono_ms = 0;
       frame_queue.clear();
       clip_queue.clear();
     }
@@ -1085,18 +1194,31 @@ struct EvidenceService::Impl {
           bool clear_snapshot = false;
           bool clear_clip = false;
           if (record.snapshot_path.has_value() && !record.snapshot_path->empty()) {
-            std::error_code ec;
-            if (std::filesystem::remove(options.data_dir / *record.snapshot_path, ec)) {
-              ++purged_snapshots;
+            bool removed = false;
+            std::error_code failure;
+            if (remove_evidence_file(options.data_dir / *record.snapshot_path, removed,
+                                     failure)) {
+              if (removed) {
+                ++purged_snapshots;
+              }
+              clear_snapshot = true;
+            } else {
+              log_warn("cannot remove expired snapshot; keeping path for retry",
+                       {{"event_id", record.id}, {"detail", failure.message()}});
             }
-            clear_snapshot = true;
           }
           if (record.clip_path.has_value() && !record.clip_path->empty()) {
-            std::error_code ec;
-            if (std::filesystem::remove(options.data_dir / *record.clip_path, ec)) {
-              ++purged_clips;
+            bool removed = false;
+            std::error_code failure;
+            if (remove_evidence_file(options.data_dir / *record.clip_path, removed, failure)) {
+              if (removed) {
+                ++purged_clips;
+              }
+              clear_clip = true;
+            } else {
+              log_warn("cannot remove expired clip; keeping path for retry",
+                       {{"event_id", record.id}, {"detail", failure.message()}});
             }
-            clear_clip = true;
           }
           if (clear_snapshot || clear_clip) {
             const Status cleared = options.event_repo->clear_evidence_paths(
@@ -1146,14 +1268,21 @@ struct EvidenceService::Impl {
             if (!above_warn()) {
               break;
             }
-            std::error_code ec;
             const std::filesystem::path file = options.data_dir / *record.clip_path;
-            const std::uintmax_t size = std::filesystem::file_size(file, ec);
-            ec.clear();
-            const bool removed = std::filesystem::remove(file, ec);
-            if (removed && !ec) {
+            std::error_code size_ec;
+            const std::uintmax_t size = std::filesystem::file_size(file, size_ec);
+            bool removed = false;
+            std::error_code remove_ec;
+            if (!remove_evidence_file(file, removed, remove_ec)) {
+              log_warn("cannot remove clip under disk pressure; keeping path for retry",
+                       {{"event_id", record.id}, {"detail", remove_ec.message()}});
+              storage = evidence_storage_bytes();
+              ratio = current_disk_ratio();
+              continue;
+            }
+            if (removed && !size_ec) {
               subtract_file_size(size);
-            } else {
+            } else if (!removed) {
               storage = evidence_storage_bytes();
             }
             const Status cleared =
@@ -1179,14 +1308,21 @@ struct EvidenceService::Impl {
             if (!above_warn()) {
               break;
             }
-            std::error_code ec;
             const std::filesystem::path file = options.data_dir / *record.snapshot_path;
-            const std::uintmax_t size = std::filesystem::file_size(file, ec);
-            ec.clear();
-            const bool removed = std::filesystem::remove(file, ec);
-            if (removed && !ec) {
+            std::error_code size_ec;
+            const std::uintmax_t size = std::filesystem::file_size(file, size_ec);
+            bool removed = false;
+            std::error_code remove_ec;
+            if (!remove_evidence_file(file, removed, remove_ec)) {
+              log_warn("cannot remove snapshot under disk pressure; keeping path for retry",
+                       {{"event_id", record.id}, {"detail", remove_ec.message()}});
+              storage = evidence_storage_bytes();
+              ratio = current_disk_ratio();
+              continue;
+            }
+            if (removed && !size_ec) {
               subtract_file_size(size);
-            } else {
+            } else if (!removed) {
               storage = evidence_storage_bytes();
             }
             const Status cleared =

@@ -151,6 +151,77 @@ bool PreviewHub::wait_live(std::string_view camera_id, std::uint64_t after_seq,
   return true;
 }
 
+bool PreviewHub::wait_live_any(const std::vector<std::string>& camera_ids,
+                               const std::map<std::string, std::uint64_t>& after_seq,
+                               int timeout_ms,
+                               std::vector<std::pair<std::string, LiveFrame>>& out) {
+  out.clear();
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (stopping_) {
+    return false;
+  }
+  const int bounded_timeout = std::clamp(timeout_ms, 1, 5000);
+  const auto has_new_frame = [&] {
+    for (const std::string& camera_id : camera_ids) {
+      const auto it = entries_.find(camera_id);
+      if (it == entries_.end() || it->second.live_jpeg.empty()) {
+        continue;
+      }
+      const auto last = after_seq.find(camera_id);
+      const std::uint64_t last_seq = last == after_seq.end() ? 0U : last->second;
+      if (it->second.live_seq > last_seq) {
+        return true;
+      }
+    }
+    return false;
+  };
+  live_cv_.wait_for(lock, std::chrono::milliseconds(bounded_timeout),
+                    [&] { return stopping_ || has_new_frame(); });
+  if (stopping_) {
+    return false;
+  }
+  for (const std::string& camera_id : camera_ids) {
+    const auto it = entries_.find(camera_id);
+    if (it == entries_.end() || it->second.live_jpeg.empty()) {
+      continue;
+    }
+    const auto last = after_seq.find(camera_id);
+    const std::uint64_t last_seq = last == after_seq.end() ? 0U : last->second;
+    if (it->second.live_seq <= last_seq) {
+      continue;
+    }
+    LiveFrame frame;
+    frame.jpeg = it->second.live_jpeg;
+    frame.width = it->second.live_width;
+    frame.height = it->second.live_height;
+    frame.captured_wall_ms = it->second.live_wall_ms;
+    frame.seq = it->second.live_seq;
+    out.emplace_back(camera_id, std::move(frame));
+  }
+  return true;
+}
+
+bool PreviewHub::try_acquire_live_stream() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stopping_ || active_live_streams_ >= kMaxLiveStreams) {
+    return false;
+  }
+  ++active_live_streams_;
+  return true;
+}
+
+void PreviewHub::release_live_stream() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (active_live_streams_ > 0) {
+    --active_live_streams_;
+  }
+}
+
+std::size_t PreviewHub::active_live_streams() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return active_live_streams_;
+}
+
 bool PreviewHub::live_frame_after(std::string_view camera_id, std::uint64_t after_seq,
                                   LiveFrame& out) const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -211,6 +282,8 @@ void PreviewHub::shutdown() {
   }
   live_cv_.notify_all();
 }
+
+// wait_live_any and stream-slot helpers live above with the other live APIs.
 
 std::string render_preview_jpeg(const cv::Mat& bgr, const std::vector<track::Track>& tracks,
                                 const std::vector<track::ZoneDefinition>& zones,

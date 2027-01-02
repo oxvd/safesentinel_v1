@@ -104,6 +104,71 @@ TEST(MetricsRegistryTest, SnapshotJsonContainsCanonicalSeriesKeys) {
   EXPECT_DOUBLE_EQ(histogram.at("max").get<double>(), 20.0);
 }
 
+TEST(MetricsRegistryTest, EscapesLabelsToPreventSeriesKeyCollisions) {
+  const MetricLabels first{{"a", "b,c=d"}};
+  const MetricLabels second{{"a", "b"}, {"c", "d"}};
+  EXPECT_NE(MetricsRegistry::series_key("m", first),
+            MetricsRegistry::series_key("m", second));
+  EXPECT_EQ(MetricsRegistry::series_key("m", first), "m{a=b\\,c\\=d}");
+  EXPECT_EQ(MetricsRegistry::series_key("m", MetricLabels{{"k", "line\nbreak"}}),
+            "m{k=line\\nbreak}");
+
+  MetricsRegistry registry;
+  registry.increment("m", first, 5);
+  registry.increment("m", second, 7);
+  EXPECT_EQ(registry.counter("m", first), 5);
+  EXPECT_EQ(registry.counter("m", second), 7);
+  const nlohmann::json snapshot = nlohmann::json::parse(registry.snapshot_json().dump());
+  EXPECT_EQ(snapshot.at("counters").size(), 2U);
+  EXPECT_EQ(snapshot.at("counters").at("m{a=b\\,c\\=d}"), 5);
+  EXPECT_EQ(snapshot.at("counters").at("m{a=b,c=d}"), 7);
+}
+
+TEST(MetricsRegistryTest, BoundsSeriesCardinalityAcrossMetricTypes) {
+  MetricsRegistry registry(8, 3);
+  registry.increment("c", MetricLabels{{"id", "1"}});
+  registry.increment("c", MetricLabels{{"id", "1"}}, 2);  // existing series allowed
+  registry.set_gauge("g", MetricLabels{{"id", "2"}}, 1.0);
+  registry.observe("h", MetricLabels{{"id", "3"}}, 1.0);
+  EXPECT_EQ(registry.dropped_series_count(), 0U);
+
+  // Cap reached: new series in any map are dropped, existing still update.
+  registry.increment("c", MetricLabels{{"id", "4"}}, 9);
+  registry.set_gauge("g", MetricLabels{{"id", "5"}}, 2.0);
+  registry.observe("h", MetricLabels{{"id", "6"}}, 3.0);
+  registry.increment("c", MetricLabels{{"id", "1"}});
+  EXPECT_EQ(registry.dropped_series_count(), 3U);
+  EXPECT_EQ(registry.counter("c", MetricLabels{{"id", "1"}}), 4);
+  EXPECT_EQ(registry.counter("c", MetricLabels{{"id", "4"}}), 0);
+  EXPECT_FALSE(registry.gauge("g", MetricLabels{{"id", "5"}}).has_value());
+  EXPECT_FALSE(registry.histogram("h", MetricLabels{{"id", "6"}}).has_value());
+  EXPECT_TRUE(registry.histogram("h", MetricLabels{{"id", "3"}}).has_value());
+
+  const nlohmann::json snapshot = nlohmann::json::parse(registry.snapshot_json().dump());
+  EXPECT_EQ(snapshot.at("counters").size(), 1U);
+  EXPECT_EQ(snapshot.at("gauges").size(), 1U);
+  EXPECT_EQ(snapshot.at("histograms").size(), 1U);
+
+  registry.reset();
+  EXPECT_EQ(registry.dropped_series_count(), 0U);
+  registry.increment("c", MetricLabels{{"id", "7"}});
+  EXPECT_EQ(registry.counter("c", MetricLabels{{"id", "7"}}), 1);
+}
+
+TEST(MetricsRegistryTest, ClampsHistogramSampleWindowToHardLimit) {
+  MetricsRegistry registry(1'000'000);
+  const std::size_t total = MetricsRegistry::kMaxHistogramSamples + 10;
+  for (std::size_t i = 1; i <= total; ++i) {
+    registry.observe("latency", static_cast<double>(i));
+  }
+  const auto summary = registry.histogram("latency");
+  ASSERT_TRUE(summary.has_value());
+  EXPECT_EQ(summary->count, total);
+  // Window holds the newest kMaxHistogramSamples samples:
+  // [11, 12, ..., 4106]; nearest-rank p50 = 11 + 2047 = 2058.
+  EXPECT_DOUBLE_EQ(summary->p50, 11.0 + static_cast<double>(MetricsRegistry::kMaxHistogramSamples / 2 - 1));
+}
+
 TEST(MetricsRegistryTest, ConcurrentIncrementsAreExact) {
   MetricsRegistry registry;
   constexpr int kThreads = 8;
