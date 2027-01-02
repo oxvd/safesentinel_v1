@@ -550,7 +550,7 @@
       '  </div>' +
       '  <div class="wiz-test-row">' +
       '    <button type="button" class="btn" id="wiz-onvif-probe"' + (W.onvif.probing ? ' disabled' : '') + '>' + (W.onvif.probing ? 'Reading…' : 'Read stream address') + '</button>' +
-      '    <span class="muted small">Uses the camera\'s ONVIF interface. The password is only used for this request and is not saved by this step.</span>' +
+      '    <span class="muted small">Uses the camera\'s ONVIF interface. The password is sent only to the camera and is not returned by the server; the stream URL below will include it for the camera login.</span>' +
       '  </div>' +
       onvifInfo +
       (onvifProfiles ?
