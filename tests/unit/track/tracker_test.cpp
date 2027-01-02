@@ -196,6 +196,28 @@ TEST(TrackerTest, LowScoreDetectionsRecoverUnmatchedTracks) {
   EXPECT_EQ(tracks[0].misses, 0U);
 }
 
+TEST(TrackerTest, LowScoreDetectionsCannotConfirmTentativeTrack) {
+  Tracker tracker(default_options(), {});
+  const Detection strong = make_detection(0, "person", 0.9F, 0.5F, 0.4F);
+  const Detection weak = make_detection(0, "person", 0.25F, 0.5F, 0.4F);
+  tracker.update({strong}, 0);
+  tracker.update({strong}, 333);
+  ASSERT_EQ(tracker.tracks().size(), 1U);
+  ASSERT_EQ(tracker.tracks()[0].state, TrackState::tentative);
+  ASSERT_EQ(tracker.tracks()[0].hits, 2U);
+
+  tracker.update({weak}, 666);
+  const auto tracks = tracker.tracks();
+  ASSERT_EQ(tracks.size(), 1U);
+  EXPECT_EQ(tracks[0].state, TrackState::tentative);
+  EXPECT_EQ(tracks[0].hits, 2U);
+  EXPECT_EQ(tracker.total_confirmed(), 0U);
+
+  // Next frame with no detections expires the tentative track after window.
+  tracker.update({}, 3500);
+  EXPECT_TRUE(tracker.tracks().empty());
+}
+
 TEST(TrackerTest, StationaryAccumulatorContinuesAcrossIntermittentDetections) {
   Tracker tracker(default_options(), {});
   const Detection det = make_detection(0, "person", 0.9F, 0.5F, 0.4F);

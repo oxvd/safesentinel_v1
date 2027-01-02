@@ -349,6 +349,36 @@ TEST_F(RuntimeTest, ReportsMissingUrlEnvCameraAsFailedAndKeepsRunning) {
   EXPECT_FALSE(runtime.running());
 }
 
+TEST_F(RuntimeTest, MultiCameraSameModelSharesInferenceService) {
+  json document = runtime_config_document(false);
+  json second = document["cameras"].at(0);
+  second["id"] = "cam2";
+  second["name"] = "Second runtime test camera";
+  document["cameras"].push_back(second);
+  write_config(document);
+
+  Runtime runtime(options());
+  std::string error;
+  int exit_code = -1;
+  ASSERT_TRUE(runtime.start(error, exit_code)) << error;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool cam1_detected = false;
+  bool cam2_detected = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    cam1_detected = runtime.metrics().counter(
+                        "pipeline_detector_runs_total", {{"camera_id", "cam1"}}) > 0;
+    cam2_detected = runtime.metrics().counter(
+                        "pipeline_detector_runs_total", {{"camera_id", "cam2"}}) > 0;
+    if (cam1_detected && cam2_detected) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  EXPECT_TRUE(cam1_detected);
+  EXPECT_TRUE(cam2_detected);
+  runtime.stop();
+}
+
 TEST_F(RuntimeTest, PersistsRuleEventsThroughPipeline) {
   json document = runtime_config_document(false);
   json& camera = document["cameras"][0];

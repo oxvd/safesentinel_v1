@@ -45,6 +45,15 @@ CameraPipeline::PreparedFrame CameraPipeline::prepare(const cv::Mat& bgr,
   prepared.decision =
       gate_->evaluate(prepared.analysis, timeline_ms, tracker_->has_live_tracks());
   ++stats_.frames_analyzed;
+  if (metrics_ != nullptr) {
+    const core::MetricLabels labels{{"camera_id", config_->camera_id}};
+    metrics_->increment("pipeline_frames_analyzed_total", labels, 1);
+    if (prepared.decision.run_detector) {
+      metrics_->increment("pipeline_detector_runs_total", labels, 1);
+    } else {
+      metrics_->increment("pipeline_gate_skips_total", labels, 1);
+    }
+  }
   if (prepared.decision.run_detector) {
     ++stats_.detector_runs;
   } else {

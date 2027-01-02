@@ -475,6 +475,15 @@ struct Runtime::Impl {
           camera_services[i] = existing_service->second.get();
           continue;
         }
+        // Multiple cameras with the same model key are staged in this loop
+        // before staged_services is committed to services_by_key. Reuse the
+        // staged service so all cameras share one worker pool (and never hold
+        // a pointer to a service discarded by a failed map insertion).
+        const auto staged_service = staged_services.find(key);
+        if (staged_service != staged_services.end()) {
+          camera_services[i] = staged_service->second.get();
+          continue;
+        }
         std::shared_ptr<vision::DetectorModel> model;
         const auto existing_model = models_by_key.find(key);
         if (existing_model != models_by_key.end()) {

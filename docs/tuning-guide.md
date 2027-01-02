@@ -6,17 +6,21 @@ config history.
 
 ## Pipeline cadence and CPU
 
-- `runtime.analysis_fps` (example/demo now 6, max 6) drives motion gate,
-  inference, tracking and rules. 6 FPS keeps per-step person movement under
-  the tracker's 0.30 IoU gate on moving subjects (see demo docs
-  `CORRECT-PERCEPTION-2027-01-02.md`). Lower it to 3, then 2, for 8+ cameras on
-  a low-power N100 if inference queue depth grows or CPU stays above ~70%;
-  validation warns if the effective keep-alive cadence can no longer satisfy
-  `tracker.confirm_window_seconds` or `max_lost_seconds`.
-- `runtime.evidence_fps` (example/demo 12, max 30; match the camera's native FPS
-  for smooth clips) controls ring-buffer frames used for evidence clips;
-  lowering it reduces JPEG encode and disk load. The demo uses 12 FPS (native
-  12 FPS source) for smooth 12 FPS H.264 clips; ring RAM is ~1.9 MB at 768x432.
+- `runtime.analysis_fps` (max 6) drives motion gate, inference, tracking and
+  rules. 6 FPS keeps per-step person movement under the tracker's 0.30 IoU gate
+  on moving subjects, so the single-camera demo and example camera explicitly
+  override to **6 FPS**. The example runtime base is **3 FPS** for additional
+  cameras; lower per-camera overrides toward 1–2 FPS for 8+ busy cameras on a
+  low-power N100. Validation warns if keep-alive cadence cannot satisfy
+  `confirm_window_seconds`/`max_lost_seconds`, and warns
+  (`multi_camera_fps_capacity_risk`) for ≥6 enabled cameras above 1 FPS because
+  the synthetic 4-vCPU/8-camera proxy completed only ~36% of 3 FPS detector runs
+  vs ~96% at 1 FPS (see `scripts/capacity_lab.py`). 1 FPS can fragment moving
+  tracks; adaptive FPS/worker budgeting is still an open slice.
+- `runtime.evidence_fps` (max 30) controls ring-buffer frames for evidence
+  clips. The example runtime base is **5 FPS**; the single example camera
+  overrides to **12 FPS** (native 12 FPS source) for smooth clips; ring RAM is
+  ~1.9 MB at 768x432. Lowering evidence FPS reduces JPEG encode/disk load.
 - Live dashboard video is clean MJPEG at up to 20 FPS only while a dashboard
   viewer is connected; detection/overlay boxes still update at `analysis_fps`.
   The browser receives all cameras on one multiplexed connection
@@ -24,8 +28,13 @@ config history.
 - Keep `motion_gate.enabled: true` and scope it to active zones. The gate
   suppresses static scenes and lighting changes; heartbeat detection keeps
   idle scenes covered.
-- Per-camera `runtime_overrides` can lower FPS or worker counts for busy
-  cameras. `inference.workers` per model is shared by cameras using that model.
+- Per-camera `runtime_overrides` **deep-merge** into runtime sections (nested
+  maps merge key-by-key, arrays/scalars replace), so a camera can override just
+  `analysis_fps` or `inference.confidence_threshold.person` without restating
+  the whole section. `inference.workers` is shared by all cameras using the same
+  model; the capacity proxy showed `workers: 2` caps 8-camera throughput near
+  ~8.7 detections/s even with 8 vCPUs — tune workers only with the capacity lab
+  and target-hardware measurements.
 - Use **System & Backup -> Metrics** to inspect `detect_latency_ms`,
   `queue_depth`, `frames_dropped`, `gate_skips`, `detector_runs` and RSS/CPU.
 
@@ -52,7 +61,14 @@ config history.
 - Benchmark detector changes with `sentinel-perception-eval` on a labeled
   YOLO-format set (see `tests/tools/perception_eval.cpp` and
   `tests/tools/prepare_coco_subset.py`); raw unlabeled detection counts are not
-  accuracy evidence.
+  accuracy evidence. Add `--degrade dark|lowlight|ir|blur|noise|jpeg30|occlude|downscale`
+  for deterministic degradation curves; synthetic presets do not validate real
+  IR/night camera accuracy.
+- Score labeled tracking/events with `sentinel-sequence-eval` (JSONL formats in
+  `tests/tools/sequence_eval.cpp`: MOTA/MOTP/IDF1/ID switches/fragmentation/
+  confirmation delay and event precision/recall/duplicates). Run the constrained
+  multi-camera proxy lab with `python3 scripts/capacity_lab.py`; CI includes
+  deterministic `perception_synthetic_test` oracle scenarios.
 - **Privacy masks:** draw them before zones; `exclude_from_analysis` prevents
   detection in neighbor/private areas, `exclude_from_evidence` blacks them out
   in snapshots/clips.

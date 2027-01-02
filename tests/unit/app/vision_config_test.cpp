@@ -202,3 +202,66 @@ TEST(VisionConfigTest, DefaultsResizeModeToFamilyTrainingTransform) {
   EXPECT_EQ(explicit_letterbox.value().model.resize_mode,
             sentinel::vision::ResizeMode::letterbox);
 }
+
+TEST(VisionConfigTest, DeepMergesPartialCameraOverrides) {
+  json document = load_example();
+  document["runtime"]["motion_gate"]["enabled"] = false;
+  document["runtime"]["motion_gate"]["track_keepalive_seconds"] = 1.0;
+  document["cameras"][0]["runtime_overrides"] = json{
+      {"analysis_fps", 4},
+      {"evidence_fps", 8},
+      {"inference",
+       json{{"confidence_threshold", json{{"person", 0.55}}},
+            {"min_box_area_norm", json{{"person", 0.001}}}}},
+      {"motion_gate", json{{"track_keepalive_seconds", 0.75}}},
+      {"tracker", json{{"min_hits_to_confirm", 2}}}};
+  const auto parsed = parse_vision_pipeline_config(document);
+  ASSERT_TRUE(parsed.ok()) << parsed.error().describe();
+  const VisionPipelineConfig& config = parsed.value();
+  EXPECT_DOUBLE_EQ(config.analysis_fps, 4.0);
+  EXPECT_DOUBLE_EQ(config.evidence_fps, 8.0);
+  // Base motion_gate fields survive a partial camera override.
+  EXPECT_FALSE(config.motion_gate.enabled);
+  EXPECT_EQ(config.motion_gate.scale_width, 320);
+  EXPECT_DOUBLE_EQ(config.motion_gate.heartbeat_seconds, 5.0);
+  EXPECT_DOUBLE_EQ(config.motion_gate.track_keepalive_seconds, 0.75);
+  // Inference maps merge recursively; model_id and sibling thresholds survive.
+  EXPECT_EQ(config.model.model_id, "dfine_nano_coco_v1");
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.confidence_default, 0.45F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.confidence_by_class.at("person"), 0.55F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.confidence_by_class.at("car"), 0.45F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_width_default, 0.0F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_width_by_class.at("person"), 0.012F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_height_by_class.at("person"), 0.02F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_area_default, 0.0003F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_area_by_class.at("person"), 0.001F);
+  // Tracker fields not named in the override come from the runtime section.
+  EXPECT_EQ(config.tracker.min_hits_to_confirm, 2);
+  EXPECT_DOUBLE_EQ(config.tracker.confirm_window_seconds, 3.0);
+  EXPECT_DOUBLE_EQ(config.tracker.max_lost_seconds, 2.0);
+  EXPECT_EQ(config.tracker.trajectory_points, 30);
+}
+
+TEST(VisionConfigTest, ExampleUsesFastSingleCameraOverrideAndSafeAddedCameraDefaults) {
+  json document = load_example();
+  const VisionPipelineConfig first = [&]() {
+    const auto parsed = parse_vision_pipeline_config(document, {}, "yard_cam_04");
+    EXPECT_TRUE(parsed.ok()) << parsed.error().describe();
+    return parsed.value();
+  }();
+  EXPECT_DOUBLE_EQ(first.analysis_fps, 6.0);
+  EXPECT_DOUBLE_EQ(first.evidence_fps, 12.0);
+
+  json added = document.at("cameras").at(0);
+  added["id"] = "added_cam";
+  added["name"] = "Added camera";
+  added.erase("runtime_overrides");
+  document["cameras"].push_back(added);
+  const VisionPipelineConfig second = [&]() {
+    const auto parsed = parse_vision_pipeline_config(document, {}, "added_cam");
+    EXPECT_TRUE(parsed.ok()) << parsed.error().describe();
+    return parsed.value();
+  }();
+  EXPECT_DOUBLE_EQ(second.analysis_fps, 3.0);
+  EXPECT_DOUBLE_EQ(second.evidence_fps, 5.0);
+}

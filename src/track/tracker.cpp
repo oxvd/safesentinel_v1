@@ -433,11 +433,13 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
     detection_matched[detection_index] = 1;
   }
 
-  // 4. Second association: low-score detections vs unmatched tracks
-  //    (ByteTrack recovery).
+  // 4. Second association: low-score detections vs unmatched confirmed/lost
+  //    tracks (ByteTrack recovery). Tentative tracks require high-score hits;
+  //    letting weak detections confirm a tentative seed lets a single high-score
+  //    false positive plus overlapping low-score noise become a confirmed track.
   std::vector<std::size_t> unmatched_tracks;
   for (std::size_t i = 0; i < existing_tracks; ++i) {
-    if (track_matched[i] == 0) {
+    if (track_matched[i] == 0 && tracks_[i].state != TrackState::tentative) {
       unmatched_tracks.push_back(i);
     }
   }

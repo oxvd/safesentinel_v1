@@ -125,3 +125,32 @@ RSS 182.5-183.0 MiB; detect p50 97.6 / p95 128.4 / p99 137.7 ms; 443 samples /
 75.0 s = 5.91 FPS; queue 0; 5 events; clip assembly p50 728 ms. 6 FPS nearly
 doubles CPU/throughput with flat RSS/clip latency and lower p95/p99 on this
 16-core Docker Desktop VM; target mini-PC 8-10 stream validation is blocked.
+
+
+## Synthetic qualification and proxy capacity (2027-01-02 follow-up)
+
+- Added deterministic synthetic oracle suite (`perception_synthetic_test`):
+  exact 6 FPS crossing event timing (confirmed at 667 ms, confirmation delay
+  333 ms, 1 ID), dropout fragmentation (36 frames, 7 gaps -> fragmentations 7,
+  ID switches 0, recall 0.75, MOTA 0.75, IDF1 0.857), 2-frame false-positive +
+  low-score noise rejection (0 confirmed tracks/events), overlapping people
+  (0 ID switches), and rendered labeled-scene subset/oracle metrics.
+- Fixed two bugs found by the synthetic/capacity work:
+  1. Low-score detections can no longer confirm tentative tracks (ByteTrack
+     recovery only applies to confirmed/lost tracks) — prevents weak noise
+     confirming a single high-score false positive.
+  2. Multi-camera startup now reuses a staged same-model `InferenceService`
+     instead of creating a duplicate/dangling service pointer for camera 2+.
+- Added deterministic image degradation presets (`dark`, `lowlight`, `ir`,
+  `blur`, `noise`, `jpeg30`, `occlude`, `downscale`) and
+  `sentinel-perception-eval --degrade` for labeled degradation curves.
+- Added tracking/event metrics library + `sentinel-sequence-eval` CLI:
+  MOTA/MOTP/IDF1/ID switches/fragmentations/false tracks/confirmation delay and
+  event P/R/F1/duplicates/start+duration errors (ready for labels).
+- Added `scripts/capacity_lab.py` constrained Docker proxy. 8 busy demo streams
+  with shared `workers: 2`: 4 vCPU @ 3 FPS completed only 36.3% of detection
+  runs (p95 305 ms, queue max 6); 4 vCPU @ 1 FPS completed 96.3% but confirmed
+  0 events (low-FPS tracking fragmentation); 8 vCPU @ 3 FPS still 36.4%
+  (worker-pool capped ~8.7 det/s). Target mini-PC capacity remains unproven;
+  example runtime base is now 3 FPS/5 FPS evidence with a single-camera 6/12
+  override and a validation warning for >=6 enabled cameras above 1 FPS.

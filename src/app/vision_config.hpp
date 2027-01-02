@@ -46,8 +46,11 @@ struct VisionPipelineConfig {
 // Extracts the vision + rule pipeline configuration for one camera. When
 // `camera_id` is empty the first enabled camera is used; otherwise the camera
 // with that id (enabled or not) is selected. Per-camera runtime_overrides
-// replace the matching runtime section (analysis_fps, evidence_fps, motion_gate,
-// inference, tracker). Relative model paths are resolved against `model_root`
+// deep-merge into the matching runtime sections (nested objects merge key by
+// key; arrays/scalars replace), so a camera can override analysis_fps,
+// evidence_fps, motion_gate, inference thresholds/size filters, or tracker
+// fields without restating the whole section. Relative model paths are resolved
+// against `model_root`
 // when provided. Rules, schedules, zones and homography are parsed through
 // rules::parse_camera_rules.
 core::Result<VisionPipelineConfig> parse_vision_pipeline_config(

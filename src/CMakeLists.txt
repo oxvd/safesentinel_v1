@@ -144,6 +144,8 @@ add_library(sentinel_vision STATIC
   vision/privacy_mask.cpp
   vision/motion_gate.cpp
   vision/perception_metrics.cpp
+  vision/sequence_metrics.cpp
+  vision/image_degradation.cpp
   vision/inference.cpp
 )
 add_library(sentinel::vision ALIAS sentinel_vision)
@@ -154,6 +156,7 @@ target_link_libraries(sentinel_vision
     onnxruntime
     opencv_core
     opencv_imgproc
+    opencv_imgcodecs
 )
 sentinel_apply_strict_warnings(sentinel_vision)
 sentinel_apply_sanitizers(sentinel_vision)

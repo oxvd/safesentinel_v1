@@ -640,6 +640,13 @@ tests run in CI; tests requiring the real D-FINE model skip automatically when
 `models/dfine_nano.onnx` is absent (`python tools/export_models.py` regenerates
 it; SHA-256 is verified before load).
 
+Synthetic correct-perception qualification covers exact trajectory/event oracle
+tests (`perception_synthetic_test`), deterministic image degradations
+(`--degrade` on `sentinel-perception-eval`), tracking/event sequence metrics
+(`sentinel-sequence-eval`) and a constrained multi-camera Docker proxy lab
+(`scripts/capacity_lab.py`). These prove deterministic logic and proxy capacity
+envelopes, not real-camera/IR accuracy or target-hardware performance.
+
 Selection and tuning come from the site config: `runtime.analysis_fps`,
 `runtime.motion_gate`, `runtime.inference` (`model_id`, thresholds, minimum box
 width/height/area, op threads), `runtime.tracker`, camera `zones` / `privacy_masks`, and

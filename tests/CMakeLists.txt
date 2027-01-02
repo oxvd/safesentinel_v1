@@ -392,6 +392,14 @@ sentinel_add_unit_test(vision_perception_metrics_test
   SOURCES unit/vision/perception_metrics_test.cpp
   LIBRARIES sentinel::vision
 )
+sentinel_add_unit_test(vision_image_degradation_test
+  SOURCES unit/vision/image_degradation_test.cpp
+  LIBRARIES sentinel::vision
+)
+sentinel_add_unit_test(vision_sequence_metrics_test
+  SOURCES unit/vision/sequence_metrics_test.cpp
+  LIBRARIES sentinel::vision
+)
 sentinel_add_unit_test(verify_config_test
   SOURCES unit/verify/verification_config_test.cpp
   LIBRARIES sentinel::verify
@@ -452,6 +460,13 @@ target_link_libraries(sentinel-perception-eval PRIVATE sentinel::vision opencv_i
 sentinel_apply_strict_warnings(sentinel-perception-eval)
 sentinel_apply_sanitizers(sentinel-perception-eval)
 
+# Sequence tracking/event evaluation harness (manual, labeled JSONL; not CI).
+add_executable(sentinel-sequence-eval tools/sequence_eval.cpp)
+set_target_properties(sentinel-sequence-eval PROPERTIES OUTPUT_NAME "sentinel-sequence-eval")
+target_link_libraries(sentinel-sequence-eval PRIVATE sentinel::vision)
+sentinel_apply_strict_warnings(sentinel-sequence-eval)
+sentinel_apply_sanitizers(sentinel-sequence-eval)
+
 # Evidence clip encoder benchmark harness (manual, not run in CI).
 add_executable(sentinel-clip-bench tools/clip_encoder_bench.cpp)
 set_target_properties(sentinel-clip-bench PROPERTIES OUTPUT_NAME "sentinel-clip-bench")
@@ -472,6 +487,14 @@ sentinel_apply_sanitizers(sentinel-vision-bench)
 
 # RTSP rig integration tests: skipped unless the rig environment variables
 # SENTINEL_RTSP_TEST_URL / SENTINEL_RTSP_BAD_AUTH_URL are set.
+sentinel_add_unit_test(perception_synthetic_test
+  SOURCES integration/perception_synthetic_test.cpp
+  LIBRARIES sentinel::app sentinel::vision sentinel::track sentinel::rules
+)
+target_compile_definitions(perception_synthetic_test
+  PRIVATE SENTINEL_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
 sentinel_add_unit_test(media_rtsp_rig_test
   SOURCES integration/media_rtsp_rig_test.cpp
   LIBRARIES sentinel::media

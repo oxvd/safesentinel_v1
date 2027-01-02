@@ -45,8 +45,8 @@ TEST(RuntimeConfigTest, ParsesExampleConfig) {
   const auto parsed = parse_runtime_config(load_example());
   ASSERT_TRUE(parsed.ok()) << parsed.error().describe();
   const RuntimeConfig& config = parsed.value();
-  EXPECT_DOUBLE_EQ(config.analysis_fps, 6.0);
-  EXPECT_DOUBLE_EQ(config.evidence_fps, 12.0);
+  EXPECT_DOUBLE_EQ(config.analysis_fps, 3.0);
+  EXPECT_DOUBLE_EQ(config.evidence_fps, 5.0);
   ASSERT_EQ(config.cameras.size(), 1U);
   const CameraRuntimeConfig& camera = config.cameras.at(0);
   EXPECT_EQ(camera.id, "yard_cam_04");

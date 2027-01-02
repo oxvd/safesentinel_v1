@@ -258,10 +258,10 @@
           "$ref": "#/definitions/guard_ui"
         },
         "motion_gate": {
-          "$ref": "#/definitions/motion_gate"
+          "$ref": "#/definitions/motion_gate_override"
         },
         "inference": {
-          "$ref": "#/definitions/inference"
+          "$ref": "#/definitions/inference_override"
         },
         "tracker": {
           "$ref": "#/definitions/tracker"
@@ -270,7 +270,7 @@
           "$ref": "#/definitions/evidence"
         },
         "baseline": {
-          "$ref": "#/definitions/baseline"
+          "$ref": "#/definitions/baseline_override"
         }
       }
     },
@@ -2105,6 +2105,226 @@
           "type": "integer",
           "minimum": 7,
           "maximum": 36500
+        }
+      }
+    },
+    "motion_gate_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "active_zones",
+            "all"
+          ]
+        },
+        "scale_width": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1920
+        },
+        "pixel_delta_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255
+        },
+        "min_changed_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "min_blob_area_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "active_hold_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "heartbeat_seconds": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 600
+        },
+        "lighting_change_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "lighting_cooldown_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60000
+        },
+        "background_alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "track_keepalive_seconds": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 600
+        }
+      }
+    },
+    "inference_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model_id": {
+          "$ref": "#/definitions/id"
+        },
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "intra_op_threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "inter_op_threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "max_queue_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "max_batch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "confidence_threshold": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9 _-]{0,63}$"
+          },
+          "properties": {
+            "default": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "min_box_width_norm": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9 _-]{0,63}$"
+          },
+          "properties": {
+            "default": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "min_box_height_norm": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9 _-]{0,63}$"
+          },
+          "properties": {
+            "default": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "min_box_area_norm": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9 _-]{0,63}$"
+          },
+          "properties": {
+            "default": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      }
+    },
+    "baseline_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "warmup_days": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 365
+        },
+        "bucket_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "min_samples_per_bucket": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "z_threshold": {
+          "type": "number",
+          "exclusiveMinimum": 1.5,
+          "maximum": 20
+        },
+        "sigma_floor_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "sigma_floor_min": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "ewma_alpha": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         }
       }
     }

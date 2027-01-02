@@ -16,6 +16,7 @@
 #include <nlohmann/json-schema.hpp>
 
 #include "config/site_config_schema_generated.hpp"
+#include "core/override_merge.hpp"
 
 namespace sentinel::core::config {
 namespace {
@@ -411,6 +412,16 @@ class SemanticValidator {
     }
   }
 
+  void validate_evidence_ratios(const Json& evidence, const std::string& evidence_path) {
+    const double warn_ratio = evidence.value("disk_warn_ratio", 0.80);
+    const double critical_ratio = evidence.value("disk_critical_ratio", 0.90);
+    if (warn_ratio >= critical_ratio) {
+      report_.add_error(append_path(evidence_path, "disk_warn_ratio"), "invalid_value",
+                        "disk_warn_ratio " + format_double(warn_ratio) +
+                            " must be below disk_critical_ratio " + format_double(critical_ratio));
+    }
+  }
+
   void validate_runtime(const Json& runtime, const ModelClasses& model_classes) {
     const double analysis_fps = runtime.at("analysis_fps").get<double>();
     const double evidence_fps = runtime.at("evidence_fps").get<double>();
@@ -427,14 +438,7 @@ class SemanticValidator {
       report_.add_error("/runtime/inference/model_id", "unknown_model",
                         "model_id '" + model_id + "' is not defined in models");
     }
-    const Json& evidence = runtime.at("evidence");
-    const double warn_ratio = evidence.value("disk_warn_ratio", 0.80);
-    const double critical_ratio = evidence.value("disk_critical_ratio", 0.90);
-    if (warn_ratio >= critical_ratio) {
-      report_.add_error("/runtime/evidence/disk_warn_ratio", "invalid_value",
-                        "disk_warn_ratio " + format_double(warn_ratio) +
-                            " must be below disk_critical_ratio " + format_double(critical_ratio));
-    }
+    validate_evidence_ratios(runtime.at("evidence"), "/runtime/evidence");
   }
 
   void validate_channels(const Json& channels, const ScheduleIds& schedule_ids) {
@@ -458,35 +462,46 @@ class SemanticValidator {
     const double runtime_evidence_fps = runtime.at("evidence_fps").get<double>();
     const std::string default_model_id =
         runtime.at("inference").at("model_id").get<std::string>();
-    const bool baseline_enabled = runtime.at("baseline").at("enabled").get<bool>();
+    const bool runtime_baseline_enabled = runtime.at("baseline").at("enabled").get<bool>();
 
     std::unordered_map<std::string, std::string> seen_camera_ids;
+    std::size_t enabled_cameras = 0;
+    double max_enabled_analysis_fps = 0.0;
     for (std::size_t i = 0; i < cameras.size(); ++i) {
       const Json& camera = cameras.at(i);
       const std::string camera_path = append_index("/cameras", i);
       const std::string camera_id = camera.at("id").get<std::string>();
       record_unique_id(seen_camera_ids, camera_id, append_path(camera_path, "id"), "camera");
 
-      std::string model_id = default_model_id;
+      const Json* overrides = nullptr;
+      if (camera.contains("runtime_overrides")) {
+        const Json& candidate = camera.at("runtime_overrides");
+        if (candidate.is_object()) {
+          overrides = &candidate;
+        }
+      }
+      const Json effective_inference =
+          core::effective_override_section(runtime, overrides, "inference");
+      const std::string model_id = effective_inference.value("model_id", default_model_id);
       double analysis_fps = runtime_analysis_fps;
       double evidence_fps = runtime_evidence_fps;
       bool has_fps_override = false;
-      if (camera.contains("runtime_overrides")) {
+      bool baseline_enabled = runtime_baseline_enabled;
+      if (overrides != nullptr) {
         const std::string overrides_path = append_path(camera_path, "runtime_overrides");
-        const Json& overrides = camera.at("runtime_overrides");
-        if (overrides.contains("inference") && overrides.at("inference").contains("model_id")) {
-          model_id = overrides.at("inference").at("model_id").get<std::string>();
+        if (overrides->contains("inference") && overrides->at("inference").is_object() &&
+            overrides->at("inference").contains("model_id")) {
           if (model_classes.find(model_id) == model_classes.end()) {
             report_.add_error(append_path(append_path(overrides_path, "inference"), "model_id"),
                               "unknown_model", "model_id '" + model_id + "' is not defined in models");
           }
         }
-        if (overrides.contains("analysis_fps")) {
-          analysis_fps = overrides.at("analysis_fps").get<double>();
+        if (overrides->contains("analysis_fps")) {
+          analysis_fps = overrides->at("analysis_fps").get<double>();
           has_fps_override = true;
         }
-        if (overrides.contains("evidence_fps")) {
-          evidence_fps = overrides.at("evidence_fps").get<double>();
+        if (overrides->contains("evidence_fps")) {
+          evidence_fps = overrides->at("evidence_fps").get<double>();
           has_fps_override = true;
         }
         if (has_fps_override && evidence_fps < analysis_fps) {
@@ -494,19 +509,25 @@ class SemanticValidator {
                               "camera effective evidence_fps " + format_double(evidence_fps) +
                                   " is below effective analysis_fps " + format_double(analysis_fps));
         }
-        if (overrides.contains("analysis_fps") || overrides.contains("motion_gate") ||
-            overrides.contains("tracker")) {
-          static const Json empty = Json::object();
-          const Json& gate = overrides.contains("motion_gate")
-                                 ? overrides.at("motion_gate")
-                                 : (runtime.contains("motion_gate") ? runtime.at("motion_gate")
-                                                                    : empty);
-          const Json& tracker = overrides.contains("tracker")
-                                    ? overrides.at("tracker")
-                                    : (runtime.contains("tracker") ? runtime.at("tracker")
-                                                                   : empty);
+        if (overrides->contains("analysis_fps") || overrides->contains("motion_gate") ||
+            overrides->contains("tracker")) {
+          const Json gate = core::effective_override_section(runtime, overrides, "motion_gate");
+          const Json tracker = core::effective_override_section(runtime, overrides, "tracker");
           validate_timing_alignment(gate, tracker, analysis_fps, overrides_path);
         }
+        if (overrides->contains("evidence")) {
+          const Json evidence = core::effective_override_section(runtime, overrides, "evidence");
+          validate_evidence_ratios(evidence, append_path(overrides_path, "evidence"));
+        }
+        if (overrides->contains("baseline")) {
+          baseline_enabled = core::effective_override_section(runtime, overrides, "baseline")
+                                 .value("enabled", runtime_baseline_enabled);
+        }
+      }
+
+      if (camera.value("enabled", false)) {
+        ++enabled_cameras;
+        max_enabled_analysis_fps = std::max(max_enabled_analysis_fps, analysis_fps);
       }
 
       std::unordered_map<std::string, std::string> zone_paths;
@@ -618,6 +639,15 @@ class SemanticValidator {
       for (std::size_t r = 0; r < rules.size(); ++r) {
         validate_rule(rules.at(r), append_index(rules_path, r), seen_rule_ids, context);
       }
+    }
+    if (enabled_cameras >= 6 && max_enabled_analysis_fps > 1.0) {
+      report_.add_warning(
+          "/runtime/analysis_fps", "multi_camera_fps_capacity_risk",
+          std::to_string(enabled_cameras) + " enabled cameras at up to " +
+              format_double(max_enabled_analysis_fps) +
+              " analysis FPS exceed the synthetic 4-vCPU/8-camera proxy envelope "
+              "(1 FPS completed ~96% of detection runs vs ~36% at 3 FPS); run "
+              "scripts/capacity_lab.py or lower per-camera analysis_fps");
     }
   }
 

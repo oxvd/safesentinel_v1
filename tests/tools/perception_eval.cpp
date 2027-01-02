@@ -28,6 +28,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "vision/detector_model.hpp"
+#include "vision/image_degradation.hpp"
 #include "vision/onnx_runtime_backend.hpp"
 #include "vision/perception_metrics.hpp"
 
@@ -73,6 +74,7 @@ void usage() {
          "  --min-box-height <f|default=f,person=f> (default 0)\n"
          "  --min-box-area <f|default=f,person=f> (default 0)\n"
          "  --class-map-file <json> (default built-in COCO 6-class map)\n"
+         "  --degrade <preset[,preset...]> (dark|lowlight|ir|blur|noise|jpeg30|occlude|downscale)\n"
          "  --dump-detections <jsonl> (per-image raw detections for offline sweeps)\n"
          "  --json-out <file>\n";
 }
@@ -196,6 +198,8 @@ int main(int argc, char** argv) {
   SizeFilterArg min_box_height;
   SizeFilterArg min_box_area;
   std::vector<float> thresholds{0.15F, 0.25F, 0.35F, 0.45F, 0.55F, 0.65F};
+  std::vector<sentinel::vision::ImageDegradation> degradations;
+  std::vector<std::string> degradation_names;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto value = [&]() -> std::string {
@@ -246,6 +250,22 @@ int main(int argc, char** argv) {
       min_box_height = parse_size_filter(value());
     } else if (arg == "--min-box-area") {
       min_box_area = parse_size_filter(value());
+    } else if (arg == "--degrade") {
+      std::istringstream list(value());
+      std::string item;
+      while (std::getline(list, item, ',')) {
+        if (item.empty()) {
+          continue;
+        }
+        const auto preset = sentinel::vision::parse_degradation_preset(item);
+        if (!preset.has_value()) {
+          std::cerr << "unknown degradation preset '" << item << "' (available: "
+                    << sentinel::vision::degradation_preset_list() << ")\n";
+          return 2;
+        }
+        degradations.push_back(*preset);
+        degradation_names.push_back(item);
+      }
     } else if (arg == "--class-map-file") {
       class_map_file = value();
     } else if (arg == "--dump-detections") {
@@ -335,6 +355,9 @@ int main(int argc, char** argv) {
         cv::resize(bgr, resized, cv::Size(max_width, height), 0.0, 0.0, cv::INTER_AREA);
         bgr = std::move(resized);
       }
+      for (const sentinel::vision::ImageDegradation& degradation : degradations) {
+        bgr = sentinel::vision::apply_degradation(bgr, degradation);
+      }
       sentinel::vision::ImageDetections image_detections;
       const auto started = std::chrono::steady_clock::now();
       const std::vector<sentinel::vision::Detection> detected = backend.detect(bgr);
@@ -396,6 +419,7 @@ int main(int argc, char** argv) {
     out["input_size"] = input_size;
     out["max_width"] = max_width;
     out["confidence_floor"] = confidence_floor;
+    out["degradations"] = degradation_names;
     out["min_box_width_default"] = min_box_width.default_value;
     out["min_box_width_by_class"] = min_box_width.by_class;
     out["min_box_height_default"] = min_box_height.default_value;

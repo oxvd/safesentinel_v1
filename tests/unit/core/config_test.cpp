@@ -1283,6 +1283,117 @@ TEST(ConfigTest, SemanticCrossReferences) {
   }
 }
 
+TEST(ConfigTest, SchemaAcceptsPartialCameraRuntimeOverrides) {
+  json document = valid_config();
+  document["cameras"][0]["runtime_overrides"] = parse_literal(
+      R"({"inference":{"confidence_threshold":{"person":0.5},"min_box_area_norm":{"person":0.001}},"motion_gate":{"track_keepalive_seconds":0.75},"baseline":{"warmup_days":3},"tracker":{"min_hits_to_confirm":2},"evidence":{"overlay":false}})");
+  expect_valid(document);
+}
+
+TEST(ConfigTest, DeepMergesCameraRuntimeOverridesForValidation) {
+  {
+    // Runtime motion gate disabled; partial camera override must inherit
+    // enabled=false instead of re-enabling with defaults and warning.
+    json document = valid_config();
+    document["runtime"]["analysis_fps"] = 3;
+    document["cameras"][0]["runtime_overrides"] =
+        parse_literal(R"({"analysis_fps":3})");
+    document["runtime"]["motion_gate"]["enabled"] = false;
+    document["runtime"]["motion_gate"]["track_keepalive_seconds"] = 2.5;
+    document["cameras"][0]["runtime_overrides"]["motion_gate"] =
+        parse_literal(R"({"track_keepalive_seconds":2.5})");
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_FALSE(has_warning(report, "/cameras/0/runtime_overrides",
+                             "tracker_confirm_unreachable"))
+        << dump_report(report);
+    EXPECT_FALSE(has_warning(report, "/cameras/0/runtime_overrides",
+                             "tracker_lost_before_keepalive"))
+        << dump_report(report);
+  }
+  {
+    // Partial camera override enabling motion gate with inherited base
+    // tracker/gate values that cannot confirm within the window.
+    json document = valid_config();
+    document["runtime"]["analysis_fps"] = 3;
+    document["runtime"]["motion_gate"]["enabled"] = true;
+    document["runtime"]["motion_gate"]["heartbeat_seconds"] = 5.0;
+    document["runtime"]["motion_gate"]["track_keepalive_seconds"] = 1.0;
+    document["runtime"]["tracker"]["min_hits_to_confirm"] = 3;
+    document["runtime"]["tracker"]["confirm_window_seconds"] = 3.0;
+    document["runtime"]["tracker"]["max_lost_seconds"] = 2.0;
+    document["cameras"][0]["runtime_overrides"] =
+        parse_literal(R"({"motion_gate":{"track_keepalive_seconds":2.0}})");
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/cameras/0/runtime_overrides",
+                            "tracker_confirm_unreachable"))
+        << dump_report(report);
+  }
+  {
+    // Camera baseline override disabled must drive rule baseline warnings.
+    json document = valid_config();
+    document["cameras"][0]["rules"][0]["use_baseline"] = true;
+    document["cameras"][0]["runtime_overrides"] =
+        parse_literal(R"({"baseline":{"enabled":false}})");
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/cameras/0/rules/0", "baseline_disabled"))
+        << dump_report(report);
+  }
+  {
+    // Camera evidence override merged with runtime critical ratio.
+    json document = valid_config();
+    document["runtime"]["evidence"]["disk_warn_ratio"] = 0.80;
+    document["runtime"]["evidence"]["disk_critical_ratio"] = 0.90;
+    document["cameras"][0]["runtime_overrides"] =
+        parse_literal(R"({"evidence":{"disk_warn_ratio":0.95}})");
+    const ValidationReport report = sentinel::core::config::validate(document);
+    EXPECT_FALSE(report.ok());
+    EXPECT_TRUE(has_error(report, "/cameras/0/runtime_overrides/evidence/disk_warn_ratio",
+                          "invalid_value"))
+        << dump_report(report);
+  }
+}
+
+TEST(ConfigTest, WarnsOnSixPlusCamerasAboveProxyFpsEnvelope) {
+  {
+    json document = valid_config();
+    const json base_camera = document["cameras"][0];
+    document["cameras"] = json::array();
+    for (int i = 0; i < 6; ++i) {
+      json camera = base_camera;
+      camera["id"] = "cam_" + std::to_string(i);
+      camera["name"] = "Camera " + std::to_string(i);
+      camera["runtime_overrides"] = parse_literal(R"({"analysis_fps":3,"evidence_fps":5})");
+      document["cameras"].push_back(std::move(camera));
+    }
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/runtime/analysis_fps",
+                            "multi_camera_fps_capacity_risk"))
+        << dump_report(report);
+  }
+  {
+    json document = valid_config();
+    json camera = document["cameras"][0];
+    camera["runtime_overrides"] = parse_literal(R"({"analysis_fps":1,"evidence_fps":5})");
+    const json base_camera = camera;
+    document["cameras"] = json::array();
+    for (int i = 0; i < 6; ++i) {
+      json entry = base_camera;
+      entry["id"] = "cam_" + std::to_string(i);
+      entry["name"] = "Camera " + std::to_string(i);
+      document["cameras"].push_back(std::move(entry));
+    }
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_FALSE(has_warning(report, "/runtime/analysis_fps",
+                             "multi_camera_fps_capacity_risk"))
+        << dump_report(report);
+  }
+}
+
 TEST(ConfigTest, SemanticWarnsOnUnknownClass) {
   {
     json document = valid_config();

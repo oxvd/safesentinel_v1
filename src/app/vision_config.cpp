@@ -7,6 +7,8 @@
 #include <string_view>
 #include <utility>
 
+#include "core/override_merge.hpp"
+
 namespace sentinel::app {
 namespace {
 
@@ -20,17 +22,6 @@ const json* find_object(const json& object, const char* key) {
     return nullptr;
   }
   return &*it;
-}
-
-const json& effective_section(const json& runtime, const json* overrides, const char* key) {
-  if (overrides != nullptr) {
-    if (const json* section = find_object(*overrides, key)) {
-      return *section;
-    }
-  }
-  static const json empty = json::object();
-  const json* base = find_object(runtime, key);
-  return base != nullptr ? *base : empty;
 }
 
 float number_or(const json& object, const char* key, float fallback) {
@@ -209,7 +200,7 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
   }
 
   // Motion gate.
-  const json& gate = effective_section(*runtime, overrides, "motion_gate");
+  const json gate = core::effective_override_section(*runtime, overrides, "motion_gate");
   config.motion_gate.enabled = bool_or(gate, "enabled", true);
   config.motion_gate.scope_all = string_or(gate, "scope", "active_zones") == "all";
   config.motion_gate.scale_width = int_or(gate, "scale_width", 320);
@@ -232,7 +223,7 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
       double_or(gate, "background_alpha", config.motion_gate.background_alpha);
 
   // Inference settings.
-  const json& inference = effective_section(*runtime, overrides, "inference");
+  const json inference = core::effective_override_section(*runtime, overrides, "inference");
   const std::string model_id = string_or(inference, "model_id", {});
   config.model_options.intra_op_threads = int_or(inference, "intra_op_threads", 2);
   config.model_options.inter_op_threads = int_or(inference, "inter_op_threads", 1);
@@ -240,7 +231,7 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
   config.inference_max_queue_depth = int_or(inference, "max_queue_depth", 16);
 
   // Tracker settings.
-  const json& tracker = effective_section(*runtime, overrides, "tracker");
+  const json tracker = core::effective_override_section(*runtime, overrides, "tracker");
   config.tracker.high_score_threshold =
       number_or(tracker, "high_score_threshold", config.tracker.high_score_threshold);
   config.tracker.low_score_threshold =
