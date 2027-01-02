@@ -114,10 +114,10 @@ COMPONENTS = [
     },
     {
         "name": "ffmpeg-libav",
-        "version": "8.1.4-43-gfc652537fd (BtbN lgpl-shared)",
+        "version": "8.1.4-55-g7a270aa3e4 (BtbN lgpl-shared)",
         "license": "LGPL-2.1-or-later",
-        "url": "https://github.com/BtbN/FFmpeg-Builds",
-        "hash": "3fb0f39d042aa5ad724ec7b32286dc25154c1b7843fa973cc46458648cdc022f",
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+        "hash": "80c973bb7d33245da672c99f60f80366551954d6782b59f427e2ab4ab0778a9d",
         "notice": "FFmpeg",
         "scope": "required",
     },

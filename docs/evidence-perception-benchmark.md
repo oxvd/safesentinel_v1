@@ -116,7 +116,12 @@ footage, and target mini-PC 8-10 stream hardware. Do not present COCO numbers
 as customer-camera accuracy; next step is labeled domain evaluation before
 model-tier/fine-tune decisions.
 
-Live demo 6 FPS single-camera measurement (same image, fresh data, 75 s):
-CPU ~167-171% (up from ~108-110% at 3 FPS in earlier live runs), RSS ~183 MiB,
-detect p50 97.6 ms / p95 128.4 ms / p99 137.7 ms, queue depth 0, 5 events in
-75 s, evidence clip assembly p50 728 ms. See demo docs for full table/status.
+Live demo single-camera measurements (fresh-data throwaway containers, same
+`0db905c` image, 50 s warm-up, 3 CPU samples 5 s apart): at **3 FPS** CPU
+samples 179.1% (startup/event spike), 86.4%, 97.2%; RSS 184.4 MiB; detect p50
+102.4 / p95 150.4 / p99 159.1 ms; 203 samples / 68.8 s = 2.95 FPS; queue 0;
+5 events; clip assembly p50 744 ms. At **6 FPS** CPU 170.9%, 167.2%, 169.9%;
+RSS 182.5-183.0 MiB; detect p50 97.6 / p95 128.4 / p99 137.7 ms; 443 samples /
+75.0 s = 5.91 FPS; queue 0; 5 events; clip assembly p50 728 ms. 6 FPS nearly
+doubles CPU/throughput with flat RSS/clip latency and lower p95/p99 on this
+16-core Docker Desktop VM; target mini-PC 8-10 stream validation is blocked.

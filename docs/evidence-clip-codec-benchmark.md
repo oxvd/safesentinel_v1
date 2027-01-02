@@ -5,16 +5,26 @@ encoder (`libopenh264`, H.264 in MP4 with `+faststart`). It replaces the old
 libx264 fallback: `libx264` is no longer built, linked, or referenced by the
 clip encoder chain.
 
+> **Pin refresh (2027-01-02):** BtbN pruned the original `autobuild-2026-12-20`
+> archives (404 in CI configure), so both URLs were refreshed to
+> `autobuild-2027-01-02-12-40` (`ffmpeg-n8.1.4-55-g7a270aa3e4`) with new
+> SHA-256 pins. The installed Linux archive was verified to contain
+> `libopenh264`, `--disable-libx264`, and no `libx264` encoder; the OpenH264
+> unit/integration gates run against the refreshed pin. Benchmark numbers below
+> were originally recorded on the 8.1.4-43 build of the same 8.1.4 LGPL/OpenH264
+> configuration. BtbN keeps only ~10 days of autobuilds, so a durable mirror or
+> from-source FFmpeg build remains an open CI supply-chain task.
+
 ## What changed in the build
 
 - **Linux and Windows x64** now both link the pinned BtbN **LGPL-only** FFmpeg
-  shared build (`ffmpeg-n8.1.4-43-gfc652537fd`, autobuild
+  shared build (`ffmpeg-n8.1.4-55-g7a270aa3e4`, autobuild
   `2026-12-20-12-53`), which embeds OpenH264 (`libopenh264` encoder) inside
   `libavcodec` and does **not** contain `libx264`.
   - Windows archive SHA-256:
-    `3fb0f39d042aa5ad724ec7b32286dc25154c1b7843fa973cc46458648cdc022f`
+    `80c973bb7d33245da672c99f60f80366551954d6782b59f427e2ab4ab0778a9d`
   - Linux x64 archive SHA-256:
-    `c84ace28d3d46f5c3f59e0530b43e47c1c49feb013cb2db66ec762cac8ba82d9`
+    `77a9e54d35db50035f36b9e2ba3a12f7256148331c50c7600a2e20576251e627`
 - Linux previously used Ubuntu's system `libavcodec-dev`/`libavformat-dev`.
   Ubuntu's FFmpeg package is built with `--enable-gpl --enable-libx264` and
   **without** `--enable-libopenh264`; that is why the runtime silently fell

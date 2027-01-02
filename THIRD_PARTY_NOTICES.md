@@ -31,7 +31,7 @@ system `libsodium` development package.
 | Component | Version | License | Copyright / notice | License text |
 |---|---|---|---|---|
 | OpenCV (core, imgproc, imgcodecs; built statically from source) | 4.14.0 | Apache-2.0 | Copyright (C) 2000-2025 OpenCV Foundation, Intel, Willow Garage, NVIDIA, AMD, Itseez, and contributors | `licenses/opencv.txt`, `licenses/opencv_COPYRIGHT.txt` |
-| FFmpeg libav: libavformat, libavcodec, libavutil, libswscale (+ runtime libswresample) | 8.1.4 (BtbN `autobuild-2026-12-20-12-53`, `ffmpeg-n8.1.4-43-gfc652537fd`, `lgpl-shared`) | LGPL-2.1+ / LGPL-3.0+ (`--enable-version3` LGPL-only build, dynamic link) | FFmpeg developers; the pinned archive ships the LGPL-3.0 text | `licenses/ffmpeg_lgpl.txt` |
+| FFmpeg libav: libavformat, libavcodec, libavutil, libswscale (+ runtime libswresample) | 8.1.4 (BtbN `autobuild-2027-01-02-12-40`, `ffmpeg-n8.1.4-55-g7a270aa3e4`, `lgpl-shared`) | LGPL-2.1+ / LGPL-3.0+ (`--enable-version3` LGPL-only build, dynamic link) | FFmpeg developers; the pinned archive ships the LGPL-3.0 text | `licenses/ffmpeg_lgpl.txt` |
 | OpenH264 (embedded in the pinned FFmpeg `libavcodec`; no separate runtime DLL on Windows) | pinned source commit `d6f1960cdd746f6dc2702d90a4162d483b932782` (2.7.0 line, 2026-12-16) | BSD-2-Clause (binary distribution terms and H.264 patent licensing require legal review) | Copyright (c) 2013, Cisco Systems | `licenses/openh264.txt` |
 
 - OpenCV is fetched from the pinned 4.14.0 tarball and built statically with
@@ -51,12 +51,12 @@ system `libsodium` development package.
     `avi` muxers. The main process still never decodes a video bitstream:
     evidence frames are JPEGs decoded by OpenCV `imgcodecs`.
   - Windows: hash-pinned BtbN FFmpeg-Builds LGPL shared archive (SHA-256
-    `3fb0f39d042aa5ad724ec7b32286dc25154c1b7843fa973cc46458648cdc022f`);
+    `80c973bb7d33245da672c99f60f80366551954d6782b59f427e2ab4ab0778a9d`);
     both MinGW and MSVC import libraries come from the same archive. The
     runtime copies `avformat-62.dll`, `avcodec-62.dll`, `avutil-60.dll`,
     `swscale-9.dll`, and `swresample-6.dll` next to the executables.
-  - Linux x64: the same pinned BtbN `ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-shared`
-    archive (SHA-256 `c84ace28d3d46f5c3f59e0530b43e47c1c49feb013cb2db66ec762cac8ba82d9`)
+  - Linux x64: the same pinned BtbN `ffmpeg-n8.1.4-55-g7a270aa3e4-linux64-lgpl-shared`
+    archive (SHA-256 `77a9e54d35db50035f36b9e2ba3a12f7256148331c50c7600a2e20576251e627`)
     is fetched by CMake; the five `libav*`/`libsw*` shared libraries are
     bundled in `/opt/safe-sentinel/lib` and loaded dynamically via
     `LD_LIBRARY_PATH`. Release builds no longer use distro FFmpeg packages

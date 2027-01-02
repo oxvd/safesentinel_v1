@@ -250,14 +250,18 @@ endif()
 # Windows: hash-pinned BtbN FFmpeg-Builds LGPL shared archive (built without
 # --enable-gpl/--enable-nonfree). It ships both MinGW (.dll.a) and MSVC (.lib)
 # import libraries so local MinGW and CI MSVC share one artifact.
-# Linux: system libav*-dev packages (LGPL shared libraries).
+# Linux: same pinned BtbN LGPL shared build (bundled under /opt/safe-sentinel/lib).
+# NOTE: BtbN retains only ~10 days of autobuild releases; the 2026-12-20 pin
+# was pruned and refreshed to autobuild-2027-01-02-12-40 on 2027-01-02. Update
+# URL/filename/hash together if the pinned release disappears (durable mirror
+# or from-source FFmpeg build still open in the construction checklist).
 #
 # Targets: FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale
 # ---------------------------------------------------------------------------
 if(WIN32)
   FetchContent_Declare(ffmpeg_prebuilt
-    URL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-20-12-53/ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-shared-8.1.zip
-    URL_HASH SHA256=3fb0f39d042aa5ad724ec7b32286dc25154c1b7843fa973cc46458648cdc022f
+    URL https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2027-01-02-12-40/ffmpeg-n8.1.4-55-g7a270aa3e4-win64-lgpl-shared-8.1.zip
+    URL_HASH SHA256=80c973bb7d33245da672c99f60f80366551954d6782b59f427e2ab4ab0778a9d
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(ffmpeg_prebuilt)
@@ -312,8 +316,8 @@ elseif(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd
   # absent and libopenh264 present). The five libav/sw* shared objects are
   # bundled in packages and loaded dynamically (no static LGPL linking).
   FetchContent_Declare(ffmpeg_prebuilt
-    URL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-20-12-53/ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-shared-8.1.tar.xz
-    URL_HASH SHA256=c84ace28d3d46f5c3f59e0530b43e47c1c49feb013cb2db66ec762cac8ba82d9
+    URL https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2027-01-02-12-40/ffmpeg-n8.1.4-55-g7a270aa3e4-linux64-lgpl-shared-8.1.tar.xz
+    URL_HASH SHA256=77a9e54d35db50035f36b9e2ba3a12f7256148331c50c7600a2e20576251e627
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   )
   FetchContent_MakeAvailable(ffmpeg_prebuilt)

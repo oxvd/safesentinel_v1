@@ -758,7 +758,10 @@ tests/        unit tests, golden fixtures, integration tests (media pipeline,
   `docs/backup-restore.md`, `docs/support-runbook.md`, `docs/api-reference.md`,
   `docs/privacy-notice-template.md`
 - Performance/soak notes: `docs/benchmarks/phase2-dev-hardware.md`,
-  `docs/benchmarks/phase7-hardening.md`
+  `docs/benchmarks/phase7-hardening.md`,
+  `docs/evidence-perception-benchmark.md`
+  (held-out COCO val2017 perception benchmark, plus
+  `docs/evidence-clip-codec-benchmark.md` for OpenH264 clip tuning)
 - Third-party licenses and obligations: `THIRD_PARTY_NOTICES.md` and
   `licenses/` (checked by `tools/check_licenses.py`, CycloneDX SBOM generated in
   CI)
