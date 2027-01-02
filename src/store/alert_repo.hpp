@@ -32,6 +32,9 @@ struct AlertRecord {
   std::string created_at_utc;
   std::optional<std::string> sent_at_utc;
   std::string updated_at_utc;
+  // Active delivery lease (claimed_by + claimed_until_utc). Null when unclaimed.
+  std::optional<std::string> claimed_by;
+  std::optional<std::string> claimed_until_utc;
 };
 
 struct AlertEnqueueResult {
@@ -48,9 +51,19 @@ class AlertRepo {
   // or existing row id.
   Result<AlertEnqueueResult> enqueue(const AlertRecord& record) const;
 
-  // Rows due for a delivery attempt at `now_utc` ordered oldest first.
+  // Rows due for a delivery attempt at `now_utc` ordered oldest first
+  // (read-only listing; active leases are excluded).
   Result<std::vector<AlertRecord>> list_due(std::string_view now_utc,
                                             std::size_t limit = 16) const;
+  // Atomically claims up to `limit` due, unclaimed/expired-lease rows for
+  // `owner_id` until `lease_until_utc`. Multiple concurrent senders receive
+  // disjoint rows; a crashed sender's lease expires for later reclaim.
+  Result<std::vector<AlertRecord>> claim_due(std::string_view owner_id,
+                                             std::string_view now_utc,
+                                             std::string_view lease_until_utc,
+                                             std::size_t limit = 16) const;
+  // Releases a claim without changing delivery status (e.g. rate-limit skip).
+  Status release_claim(std::int64_t id, std::string_view updated_at_utc) const;
   Result<std::optional<AlertRecord>> get(std::int64_t id) const;
 
   // Records one delivery attempt (attempts/status/next attempt/error/code).
@@ -70,7 +83,8 @@ class AlertRepo {
   Result<std::vector<AlertRecord>> list_filtered(const std::optional<std::string>& status,
                                                  const std::optional<std::string>& channel_id,
                                                  std::size_t limit = 100) const;
-  // Manual retry: moves a row back to pending with next_attempt_at_utc = now.
+  // Manual retry: moves a row back to pending with next_attempt_at_utc = now,
+  // resets attempts to 0 and clears any delivery lease.
   Status requeue(std::int64_t id, std::string_view now_utc) const;
   // pending + failed_retryable rows (outbox_pending gauge).
   Result<int> count_pending() const;
@@ -79,7 +93,8 @@ class AlertRepo {
   Result<int> count_notifications_for_rule_since(std::string_view camera_id,
                                                  std::string_view rule_id,
                                                  std::string_view since_utc) const;
-  // Maintenance: delete outbox rows created before the cutoff (90 days).
+  // Maintenance: delete terminal outbox rows created before the cutoff
+  // (90 days). Pending/retryable rows are never purged.
   Result<int> purge_older_than(std::string_view cutoff_utc) const;
 
  private:

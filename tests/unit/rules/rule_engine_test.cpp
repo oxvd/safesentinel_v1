@@ -379,6 +379,58 @@ TEST(RuleEngineTest, ScheduleGatingStartsAndClosesEvents) {
   EXPECT_EQ(events[0].updated_utc_ms, kNoonUtc + 3601000);
 }
 
+TEST(RuleEngineTest, ScheduleInactiveIntervalsDoNotAccrueEvaluatorDwell) {
+  ScheduleSpec spec;
+  spec.id = "noon";
+  spec.timezone = "UTC";
+  spec.windows = {ScheduleWindow{12 * 60, 13 * 60}};
+  auto compiled = Schedule::compile(spec);
+  ASSERT_TRUE(compiled.ok()) << compiled.error().describe();
+  std::vector<Schedule> schedules;
+  schedules.push_back(std::move(compiled.value()));
+
+  RuleDefinition rule = make_rule(RuleType::crowding, "crowd", {"bay"}, {"person"});
+  rule.schedule = "noon";
+  rule.params.max_count = 1;
+  rule.params.crowding_min_dwell_seconds = 5.0;
+  rule.persistence = {1, 2.0, 1.0};
+  rule.cooldown = {60.0, CooldownScope::subject};
+  auto engine = build_engine({rule}, {make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)},
+                             std::move(schedules));
+  const Track person = make_track(1, "person", 0.5F, 0.5F);
+  constexpr std::int64_t kNoonUtc = 1781956800000;  // 2026-06-20T12:00:00Z
+
+  EXPECT_TRUE(feed(*engine, 0, {person}, kNoonUtc).empty());     // starts dwell at mono 0
+  EXPECT_TRUE(feed(*engine, 1000, {person}, kNoonUtc + 1000).empty());
+  // 13:00 inactive: schedule gating resets evaluator-owned dwell timers.
+  EXPECT_TRUE(feed(*engine, 2000, {person}, kNoonUtc + 3600000).empty());
+  // Next day noon with a long monotonic gap must restart the 5 s dwell.
+  EXPECT_TRUE(feed(*engine, 200000, {person}, kNoonUtc + 86'400'000).empty());
+  // 5 s of active dwell after reactivation confirms the event.
+  const auto events = feed(*engine, 205000, {person}, kNoonUtc + 86'405'000);
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(events[0].kind, RuleEventKind::confirmed);
+}
+
+TEST(RuleEngineTest, ShutdownResetsEvaluatorOwnedDwellState) {
+  RuleDefinition rule = make_rule(RuleType::crowding, "crowd", {"bay"}, {"person"});
+  rule.params.max_count = 1;
+  rule.params.crowding_min_dwell_seconds = 5.0;
+  rule.persistence = {1, 2.0, 1.0};
+  rule.cooldown = {60.0, CooldownScope::subject};
+  auto engine = build_engine({rule}, {make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)});
+  const Track person = make_track(1, "person", 0.5F, 0.5F);
+
+  EXPECT_TRUE(feed(*engine, 0, {person}, 1000).empty());  // dwell timer starts
+  EXPECT_TRUE(engine->shutdown(1000, 2000).empty());
+  EXPECT_EQ(engine->instance_count(), 0U);
+  // Long monotonic gap after shutdown must not inherit the pre-shutdown timer.
+  EXPECT_TRUE(feed(*engine, 200000, {person}, 3000).empty());
+  const auto events = feed(*engine, 205000, {person}, 4000);
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(events[0].kind, RuleEventKind::confirmed);
+}
+
 TEST(RuleEngineTest, EscalatesSeverityOnceAfterConfiguredDuration) {
   RuleDefinition rule = presence_rule();
   rule.severity = Severity::low;

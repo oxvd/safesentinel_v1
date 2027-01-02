@@ -16,8 +16,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <sddl.h>
 #include <windows.h>
+#include <sddl.h>
 #else
 #include <cerrno>
 #include <cstring>
@@ -143,7 +143,8 @@ Status write_file_atomic(const std::filesystem::path& final_path, std::string_vi
       const Status restricted = restrict_owner_dacl(temp_path);
       if (!restricted) {
         DeleteFileW(temp_path.c_str());
-        return restricted.error();
+        return Status::error(restricted.error().code, restricted.error().message,
+                             restricted.error().context);
       }
     }
     if (MoveFileExW(temp_path.c_str(), final_path.c_str(),

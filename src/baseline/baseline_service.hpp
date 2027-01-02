@@ -139,7 +139,9 @@ class BaselineService {
   void maintenance_loop();
   void run_maintenance_locked(std::int64_t now_utc_ms);
   void flush_locked();
-  GroupState& ensure_group_locked(const GroupKey& key, std::int64_t first_seen_ms);
+  // Returns nullptr (and logs) when backing-DB reads fail, so callers skip
+  // the observation instead of resetting warm-up or destroying old-hash data.
+  GroupState* ensure_group_locked(const GroupKey& key, std::int64_t first_seen_ms);
   std::vector<rules::BaselineEvaluation> commit_window_locked(
       const BaselineWindowObservation& observation, std::int64_t now_utc_ms);
   const BaselineCameraConfig* find_camera_locked(std::string_view camera_id) const;

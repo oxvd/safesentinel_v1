@@ -295,6 +295,17 @@ TEST(RuleConfigTest, ParsesHomographyAndRejectsDegenerateOrInvalidRules) {
   ASSERT_FALSE(bad_crowding.ok());
   EXPECT_EQ(bad_crowding.error().code, ErrorCode::invalid_argument);
 
+  // Crowding with non-positive max_count is rejected.
+  json zero_crowding = minimal_document();
+  zero_crowding["cameras"][0]["rules"] = json::array({rule_json(R"({
+    "id": "crowd", "name": "Crowd", "type": "crowding", "enabled": true,
+    "severity": "medium", "zones": ["loading_bay_2"], "target_classes": ["person"],
+    "schedule": "always", "params": {"max_count": 0}, "notify": []
+  })")});
+  const auto bad_zero_crowding = parse_camera_rules(zero_crowding, "yard_cam_04");
+  ASSERT_FALSE(bad_zero_crowding.ok());
+  EXPECT_EQ(bad_zero_crowding.error().code, ErrorCode::invalid_argument);
+
   // line_crossing without line.
   json crossing = minimal_document();
   crossing["cameras"][0]["rules"] = json::array({rule_json(R"({

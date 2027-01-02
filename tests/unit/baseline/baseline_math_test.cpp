@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -137,6 +138,29 @@ TEST(BaselineMathTest, MetricDeltaDefaultsRespectSigmaFloor) {
   EXPECT_DOUBLE_EQ(deltas.at("count"), 2.0);
   EXPECT_DOUBLE_EQ(deltas.at("dwell"), 15.0);
   EXPECT_DOUBLE_EQ(deltas.at("speed"), 0.01);
+}
+
+TEST(BaselineMathTest, NonFiniteValuesAreIgnoredAndNeutral) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  WelfordStats stats;
+  stats.update(nan);
+  stats.update(inf);
+  EXPECT_EQ(stats.n, 0U);
+  EXPECT_DOUBLE_EQ(stats.mean, 0.0);
+  EXPECT_DOUBLE_EQ(stats.m2, 0.0);
+  stats.update(2.0);
+  EXPECT_EQ(stats.n, 1U);
+
+  BaselineConfig config;
+  const BaselineScore score = score_baseline(nan, stats, config, 1.0, true);
+  EXPECT_FALSE(score.anomalous);
+  EXPECT_DOUBLE_EQ(score.score, 0.0);
+
+  EXPECT_DOUBLE_EQ(ewma_mean_update(5.0, nan, 0.5), 5.0);
+  EXPECT_DOUBLE_EQ(ewma_mean_update(nan, 5.0, 0.5), 5.0);
+  EXPECT_NEAR(ewma_m2_update(100.0, nan, 2, 0.5), 80.0, 1e-9);
+  EXPECT_TRUE(std::isfinite(ewma_m2_update(100.0, 10.0, 2, nan)));
 }
 
 TEST(BaselineMathTest, EwmaDriftAdaptationBoundsAndDirection) {

@@ -29,6 +29,15 @@ double StationaryMemory::observe(float anchor_x, float anchor_y, int class_id,
                                  std::uint64_t track_id, std::int64_t now_mono_ms, bool slow,
                                  double track_stationary_seconds,
                                  bool allow_track_break_continuation) {
+  return observe_samples(anchor_x, anchor_y, class_id, track_id, now_mono_ms, slow,
+                         track_stationary_seconds, allow_track_break_continuation)
+      .stationary_seconds;
+}
+
+StationaryObservation StationaryMemory::observe_samples(
+    float anchor_x, float anchor_y, int class_id, std::uint64_t track_id,
+    std::int64_t now_mono_ms, bool slow, double track_stationary_seconds,
+    bool allow_track_break_continuation) {
   const Key key{cell_index(anchor_x, cell_size_), cell_index(anchor_y, cell_size_), class_id};
   const double max_gap_ms = max_gap_seconds_ * 1000.0;
   // Drop stale entries so long-gone stationary periods never continue.
@@ -44,25 +53,26 @@ double StationaryMemory::observe(float anchor_x, float anchor_y, int class_id,
   const double seed_seconds = std::max(0.0, track_stationary_seconds);
   if (!slow) {
     entries_.erase(key);
-    return 0.0;
+    return {};
   }
   const auto it = entries_.find(key);
   if (it == entries_.end()) {
-    entries_.emplace(key, Entry{track_id, now_mono_ms, seed_seconds});
-    return seed_seconds;
+    entries_.emplace(key, Entry{track_id, now_mono_ms, seed_seconds, 1});
+    return StationaryObservation{seed_seconds, 1};
   }
   Entry& entry = it->second;
   const double gap_seconds =
       std::max(0.0, static_cast<double>(now_mono_ms - entry.last_seen_mono_ms) / 1000.0);
   if (gap_seconds > max_gap_seconds_ ||
       (entry.track_id != track_id && !allow_track_break_continuation)) {
-    entry = Entry{track_id, now_mono_ms, seed_seconds};
-    return seed_seconds;
+    entry = Entry{track_id, now_mono_ms, seed_seconds, 1};
+    return StationaryObservation{seed_seconds, 1};
   }
   entry.accumulated_seconds += gap_seconds;
   entry.track_id = track_id;
   entry.last_seen_mono_ms = now_mono_ms;
-  return entry.accumulated_seconds;
+  ++entry.speed_samples;
+  return StationaryObservation{entry.accumulated_seconds, entry.speed_samples};
 }
 
 void StationaryMemory::clear() { entries_.clear(); }

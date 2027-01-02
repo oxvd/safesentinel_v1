@@ -221,6 +221,12 @@ core::Result<bool> apply_params(RuleDefinition& definition, const json& params) 
                      definition.id};
       }
       p.max_count = max_count->get<int>();
+      if (p.max_count <= 0) {
+        return Error{ErrorCode::invalid_argument,
+                     "crowding rule '" + definition.id +
+                         "' requires params.max_count >= 1",
+                     definition.id};
+      }
       override_number(params, "min_dwell_seconds", p.crowding_min_dwell_seconds);
       override_int(params, "count_lost_grace_ms", p.count_lost_grace_ms);
       break;

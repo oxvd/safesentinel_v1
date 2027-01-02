@@ -86,6 +86,49 @@ TEST(RuleEventRotationTest, ReclipsContinuouslyMatchedEventWithoutCooldown) {
   EXPECT_EQ(rotated_again[1].kind, RuleEventKind::confirmed);
 }
 
+TEST(RuleEventRotationTest, RotationResetsConfidenceStatistics) {
+  RuleDefinition rule = make_rule(RuleType::zone_presence, "r_watch", {"bay"}, {"person"});
+  rule.params.min_dwell_seconds = 0.0;
+  rule.params.min_confidence = 0.0;
+  rule.persistence = {1, 2.0, 1.5};
+  rule.cooldown = {60.0, CooldownScope::zone};
+  rule.max_event_seconds = 10.0;
+  RuleEngineOptions options;
+  options.camera_id = "cam";
+  auto counter = std::make_shared<int>(0);
+  options.event_id_factory = [counter]() {
+    return "evt_" + std::to_string(++(*counter));
+  };
+  RuleEngine engine(options, {rule}, {make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)}, {});
+
+  auto track = make_track(1, "person", 0.5F, 0.5F, sentinel::track::TrackState::confirmed, 0.0F,
+                          0.0F);
+  set_zone_dwell(track, "bay", 0, 0.5F, 0.5F);
+  const auto feed = [&](std::int64_t now_ms, float confidence) {
+    track.confidence_ema = confidence;
+    RuleFrameInput input;
+    input.now_mono_ms = now_ms;
+    input.now_utc_ms = 1'767'225'600'000 + now_ms;
+    input.tracks = {track};
+    return engine.process(input);
+  };
+
+  const auto first = feed(0, 0.0F);
+  ASSERT_EQ(first.size(), 1U);
+  EXPECT_EQ(first[0].kind, RuleEventKind::confirmed);
+  for (std::int64_t t = 1000; t < 10000; t += 1000) {
+    (void)feed(t, 0.0F);  // low-confidence samples fill the first event
+  }
+  const auto rotated = feed(10000, 1.0F);
+  ASSERT_EQ(rotated.size(), 2U);
+  EXPECT_EQ(rotated[0].kind, RuleEventKind::closed);
+  EXPECT_EQ(rotated[1].kind, RuleEventKind::confirmed);
+  // New event confidence = current frame only (1.0), hits=1, min_hits=1:
+  // score = 0.7 + 0.1 * (0.5*1.0 + 0.5*(1/2)) = 0.775. Carrying the old
+  // zero-confidence samples would yield ~0.73.
+  EXPECT_NEAR(rotated[1].score, 0.775, 1e-6);
+}
+
 TEST(RuleEventRotationTest, WildcardTargetClassMatchesEveryDetectedClass) {
   RuleDefinition rule = make_rule(RuleType::zone_presence, "r_any", {"bay"}, {"*"});
   rule.params.min_dwell_seconds = 0.0;

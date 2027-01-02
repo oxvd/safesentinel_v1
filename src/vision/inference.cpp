@@ -32,17 +32,22 @@ InferenceService::InferenceService(DetectorBackendFactory backend_factory,
 InferenceService::~InferenceService() { stop(); }
 
 void InferenceService::start() {
-  std::vector<std::unique_ptr<IDetectorBackend>> backends;
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  std::vector<std::thread> previous_workers;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (running_) {
       return;
     }
-    stopping_ = false;
-    running_ = true;
-    order_.clear();
-    pending_.clear();
+    previous_workers = std::move(workers_);
+    workers_.clear();
   }
+  for (std::thread& worker : previous_workers) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+  std::vector<std::unique_ptr<IDetectorBackend>> backends;
   try {
     backends.reserve(static_cast<std::size_t>(options_.workers));
     for (int i = 0; i < options_.workers; ++i) {
@@ -53,40 +58,108 @@ void InferenceService::start() {
       backends.push_back(std::move(backend));
     }
   } catch (...) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    running_ = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      running_ = false;
+      stopping_ = false;
+      order_.clear();
+      pending_.clear();
+      in_flight_.clear();
+      update_queue_gauge_locked();
+    }
     throw;
   }
+
+  bool spawn_failed = false;
+  std::exception_ptr spawn_error;
+  std::vector<std::thread> cleanup_workers;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    workers_.reserve(static_cast<std::size_t>(options_.workers));
-    for (auto& backend : backends) {
-      workers_.emplace_back([this, instance = std::move(backend)]() mutable {
-        worker_loop(std::move(instance));
-      });
+    stopping_ = false;
+    running_ = true;
+    ++run_generation_;
+    const std::uint64_t generation = run_generation_;
+    order_.clear();
+    pending_.clear();
+    in_flight_.clear();
+    update_queue_gauge_locked();
+    try {
+      workers_.reserve(static_cast<std::size_t>(options_.workers));
+      for (auto& backend : backends) {
+        workers_.emplace_back([this, generation, instance = std::move(backend)]() mutable {
+          worker_loop(std::move(instance), generation);
+        });
+      }
+    } catch (...) {
+      spawn_failed = true;
+      spawn_error = std::current_exception();
+      stopping_ = true;
+      running_ = false;
+      order_.clear();
+      pending_.clear();
+      in_flight_.clear();
+      update_queue_gauge_locked();
+      cleanup_workers = std::move(workers_);
+      workers_.clear();
     }
+  }
+  if (spawn_failed) {
+    cv_.notify_all();
+    for (std::thread& worker : cleanup_workers) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+    std::rethrow_exception(spawn_error);
   }
 }
 
 void InferenceService::stop() {
+  std::vector<std::thread> to_join;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_ && workers_.empty()) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!running_ && workers_.empty()) {
+        return;
+      }
+      bool called_from_worker = false;
+      const std::thread::id self = std::this_thread::get_id();
+      for (const std::thread& worker : workers_) {
+        if (worker.get_id() == self) {
+          called_from_worker = true;
+          break;
+        }
+      }
+      stopping_ = true;
+      running_ = false;
+      order_.clear();
+      pending_.clear();
+      in_flight_.clear();
+      update_queue_gauge_locked();
+      if (!called_from_worker) {
+        to_join = std::move(workers_);
+        workers_.clear();
+      }
+    }
+    cv_.notify_all();
+    if (to_join.empty()) {
+      // Either called from a result callback on a worker thread (it cannot
+      // join itself or its peers; they exit after callbacks return and are
+      // joined by a later stop()/destructor) or there was nothing to join.
       return;
     }
-    stopping_ = true;
-    running_ = false;
-    order_.clear();
-    pending_.clear();
-    update_queue_gauge_locked();
   }
-  cv_.notify_all();
-  for (std::thread& worker : workers_) {
-    if (worker.joinable()) {
+  for (std::thread& worker : to_join) {
+    if (!worker.joinable()) {
+      continue;
+    }
+    if (worker.get_id() == std::this_thread::get_id()) {
+      worker.detach();
+    } else {
       worker.join();
     }
   }
-  workers_.clear();
 }
 
 bool InferenceService::submit(InferenceRequest request) {
@@ -130,23 +203,49 @@ void InferenceService::update_queue_gauge_locked() const {
   }
 }
 
-void InferenceService::worker_loop(std::unique_ptr<IDetectorBackend> backend) {
+bool InferenceService::has_eligible_locked() const {
+  for (const std::string& camera_id : order_) {
+    if (in_flight_.find(camera_id) == in_flight_.end()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string InferenceService::take_eligible_locked() {
+  for (auto it = order_.begin(); it != order_.end(); ++it) {
+    if (in_flight_.find(*it) == in_flight_.end()) {
+      const std::string camera_id = *it;
+      order_.erase(it);
+      return camera_id;
+    }
+  }
+  return {};
+}
+
+void InferenceService::worker_loop(std::unique_ptr<IDetectorBackend> backend,
+                                   std::uint64_t generation) {
   for (;;) {
     InferenceRequest request;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_.wait(lock, [this] { return stopping_ || !order_.empty(); });
-      if (stopping_) {
+      cv_.wait(lock, [this, generation] {
+        return stopping_ || run_generation_ != generation || has_eligible_locked();
+      });
+      if (stopping_ || run_generation_ != generation) {
         return;
       }
-      const std::string camera_id = order_.front();
-      order_.pop_front();
+      const std::string camera_id = take_eligible_locked();
+      if (camera_id.empty()) {
+        continue;
+      }
       const auto it = pending_.find(camera_id);
       if (it == pending_.end()) {
         continue;
       }
       request = std::move(it->second);
       pending_.erase(it);
+      in_flight_.insert(camera_id);
       update_queue_gauge_locked();
     }
 
@@ -154,6 +253,7 @@ void InferenceService::worker_loop(std::unique_ptr<IDetectorBackend> backend) {
     result.camera_id = request.camera_id;
     result.frame_seq = request.frame_seq;
     result.timestamp_mono_ms = request.timestamp_mono_ms;
+    result.generation = request.generation;
     const auto started = std::chrono::steady_clock::now();
     try {
       result.detections = backend->detect(request.frame);
@@ -170,6 +270,7 @@ void InferenceService::worker_loop(std::unique_ptr<IDetectorBackend> backend) {
                                 .count()) /
         1000.0;
 
+    bool deliver = true;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (result.failed) {
@@ -177,16 +278,27 @@ void InferenceService::worker_loop(std::unique_ptr<IDetectorBackend> backend) {
       } else {
         ++processed_count_;
       }
+      deliver = !stopping_ && run_generation_ == generation;
     }
     if (options_.metrics != nullptr) {
       options_.metrics->observe("detect_latency_ms", elapsed_ms);
     }
-    if (options_.on_result) {
+    if (deliver && options_.on_result) {
       try {
         options_.on_result(result);
       } catch (...) {
         // A failing result consumer must never terminate an inference worker.
       }
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (run_generation_ == generation) {
+        in_flight_.erase(request.camera_id);
+      }
+    }
+    cv_.notify_all();
+    if (!deliver) {
+      return;
     }
   }
 }

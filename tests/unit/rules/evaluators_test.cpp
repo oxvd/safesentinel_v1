@@ -218,6 +218,45 @@ TEST(StationaryEvaluatorTest, ContinuesAcrossTrackBreaksWhenEnabled) {
   EXPECT_NEAR(signal.metrics.at("stationary_seconds").get<double>(), 3.0, 1e-9);
 }
 
+TEST(StationaryEvaluatorTest, MinSpeedSamplesCountsStationarySamplesNotTrackHits) {
+  RuleDefinition rule = make_rule(RuleType::stationary, "idle", {"bay"}, {"truck"});
+  rule.params.min_dwell_seconds = 0.0;
+  rule.params.min_track_age_seconds = 0.0;
+  rule.params.min_speed_samples = 5;
+  const std::vector<ZoneRuleView> zones{make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)};
+  const auto evaluator = make_evaluator(rule);
+  Track track = make_track(5, "truck", 0.5F, 0.5F, TrackState::confirmed, 0.001F);
+  track.hits = 100;  // total track hits must not satisfy min_speed_samples
+  std::vector<Track> tracks{track};
+  for (std::int64_t now : {0, 1000, 2000, 3000}) {
+    EXPECT_FALSE(evaluator->evaluate(make_context(tracks, rule, zones, now)).matched) << now;
+  }
+  const RuleSignal signal = evaluator->evaluate(make_context(tracks, rule, zones, 4000));
+  ASSERT_TRUE(signal.matched);
+  EXPECT_EQ(signal.metrics.at("speed_samples"), 5);
+}
+
+TEST(StationaryEvaluatorTest, FallsBackToNormalizedThresholdWhenWorldSpeedUnavailable) {
+  RuleDefinition rule = make_rule(RuleType::stationary, "idle", {"bay"}, {"truck"});
+  rule.params.min_dwell_seconds = 3.0;
+  rule.params.min_track_age_seconds = 0.0;
+  rule.params.min_speed_samples = 1;
+  rule.params.max_speed_norm = 0.008;
+  rule.params.max_speed_world_mps = 1.0;
+  const std::vector<ZoneRuleView> zones{make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)};
+  const Homography homography = test_homography();
+  const auto evaluator = make_evaluator(rule);
+  // Homography present but trajectory has no pair -> normalized speed (0.05)
+  // must be compared against max_speed_norm (0.008), not the world threshold.
+  Track fast = make_track(9, "truck", 0.5F, 0.5F, TrackState::confirmed, 0.05F);
+  std::vector<Track> tracks{fast};
+  for (std::int64_t now : {0, 1000, 2000, 3000}) {
+    RuleContext context = make_context(tracks, rule, zones, now);
+    context.homography = &homography;
+    EXPECT_FALSE(evaluator->evaluate(context).matched) << now;
+  }
+}
+
 TEST(StationaryEvaluatorTest, UsesWorldSpeedWhenHomographyIsCalibrated) {
   RuleDefinition rule = make_rule(RuleType::stationary, "idle", {"bay"}, {"truck"});
   rule.params.min_dwell_seconds = 3.0;
@@ -304,6 +343,27 @@ TEST(WrongDirectionEvaluatorTest, ChecksHeadingToleranceSpeedAgeDistanceAndZone)
   tracks[0].trajectory = {{0.7F, 0.5F, 0}, {0.5F, 0.5F, 1000}};
   tracks[0].anchor_x = 0.1F;  // outside the lane
   EXPECT_FALSE(evaluator->evaluate(make_context(tracks, rule, zones, 1000)).matched);
+}
+
+TEST(WrongDirectionEvaluatorTest, UsesPathLengthRatherThanStraightLineDisplacement) {
+  const DirectionVector allowed{Vec2{0.0, 0.5}, Vec2{1.0, 0.5}, 30.0};
+  RuleDefinition rule = make_rule(RuleType::wrong_direction, "wrong", {"lane"}, {"car"});
+  rule.params.min_speed_norm = 0.015;
+  rule.params.min_track_age_seconds = 1.0;
+  rule.params.min_distance_norm = 0.02F;
+  const std::vector<ZoneRuleView> zones{make_zone("lane", 0.2F, 0.2F, 0.8F, 0.8F, allowed)};
+  const auto evaluator = make_evaluator(rule);
+  Track track = make_track(5, "car", 0.6F, 0.6F, TrackState::confirmed, 0.1F);
+  track.age_seconds = 2.0;
+  track.velocity_x = -0.1F;  // against allowed +x
+  track.velocity_y = 0.0F;
+  // Starts and ends at the same anchor (straight displacement 0) but travels
+  // an L-shaped path of ~0.283 normalized units.
+  track.trajectory = {{0.6F, 0.4F, 0}, {0.5F, 0.5F, 500}, {0.6F, 0.6F, 1000}};
+  std::vector<Track> tracks{track};
+  const RuleSignal signal = evaluator->evaluate(make_context(tracks, rule, zones, 1000));
+  ASSERT_TRUE(signal.matched);
+  EXPECT_NEAR(signal.metrics.at("distance_travelled_norm").get<double>(), 0.2828427, 1e-4);
 }
 
 TEST(WrongDirectionEvaluatorTest, InlineDirectionOverridesZoneDirection) {
@@ -475,6 +535,20 @@ TEST(CrowdingEvaluatorTest, CountsOnlyMatchingTracksInsideZoneForDwell) {
   EXPECT_NEAR(signal.metrics.at("count_duration_seconds").get<double>(), 0.0, 1e-9);
 }
 
+TEST(CrowdingEvaluatorTest, NonPositiveThresholdNeverFiresOnEmptyZone) {
+  RuleDefinition rule = make_rule(RuleType::crowding, "crowd", {"bay"}, {"person"});
+  rule.params.max_count = 0;
+  rule.params.crowding_min_dwell_seconds = 0.0;
+  const std::vector<ZoneRuleView> zones{make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)};
+  const auto evaluator = make_evaluator(rule);
+  std::vector<Track> empty;
+  RuleContext context = make_context(empty, rule, zones, 0);
+  context.zone_id = "bay";
+  EXPECT_FALSE(evaluator->evaluate(context).matched);
+  context.now_mono_ms = 10000;
+  EXPECT_FALSE(evaluator->evaluate(context).matched);
+}
+
 TEST(CrowdingEvaluatorTest, CountLostGraceIncludesRecentlyLostTracks) {
   RuleDefinition rule = make_rule(RuleType::crowding, "crowd", {"bay"}, {"person"});
   rule.params.max_count = 3;
@@ -558,6 +632,7 @@ TEST(BaselineAnomalyEvaluatorTest, FiresOnlyOnWarmedUpSignificantDelta) {
 
   BaselineEvaluation baseline;
   baseline.zone_id = "bay";
+  baseline.class_name = "person";
   baseline.metric = "count";
   baseline.observed = 15.0;
   baseline.mean = 5.0;
@@ -571,8 +646,14 @@ TEST(BaselineAnomalyEvaluatorTest, FiresOnlyOnWarmedUpSignificantDelta) {
 
   RuleSignal signal = evaluator->evaluate(context);
   ASSERT_TRUE(signal.matched);
-  EXPECT_EQ(signal.subject_key, "zone:bay:count");
+  EXPECT_EQ(signal.subject_key, "zone:bay:person:count");
   EXPECT_EQ(signal.zone_id, "bay");
+  baseline.class_name = "truck";
+  const RuleSignal other_class = evaluator->evaluate(context);
+  ASSERT_TRUE(other_class.matched);
+  EXPECT_EQ(other_class.subject_key, "zone:bay:truck:count");
+  EXPECT_NE(other_class.subject_key, signal.subject_key);
+  baseline.class_name = "person";
   EXPECT_NEAR(signal.metrics.at("observed").get<double>(), 15.0, 1e-9);
   EXPECT_NEAR(signal.metrics.at("mean").get<double>(), 5.0, 1e-9);
   EXPECT_NEAR(signal.metrics.at("z").get<double>(), 5.0, 1e-9);

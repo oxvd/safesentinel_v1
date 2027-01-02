@@ -347,6 +347,96 @@ TEST(InferenceServiceTest, HandlesBackendAndCallbackFailures) {
   service.stop();
 }
 
+TEST(InferenceServiceTest, OrdersPerCameraResultsWithMultipleWorkers) {
+  Collector collector;
+  Gate gate;
+  std::atomic<int> calls{0};
+  InferenceServiceOptions options;
+  options.workers = 2;
+  options.max_queue_depth = 4;
+  options.on_result = [&collector](InferenceResult result) { collector.add(std::move(result)); };
+
+  InferenceService service(
+      [&gate, &calls]() {
+        return std::make_unique<MockBackend>([&gate, &calls](const cv::Mat& frame) {
+          if (++calls == 1) {
+            gate.enter();
+          }
+          Detection detection;
+          detection.score = static_cast<float>(frame.at<cv::Vec3b>(0, 0)[0]);
+          return std::vector<Detection>{detection};
+        });
+      },
+      options);
+  service.start();
+  ASSERT_TRUE(service.submit(make_request("cam_a", 1, 1)));
+  ASSERT_TRUE(gate.wait_entered(1));
+  ASSERT_TRUE(service.submit(make_request("cam_a", 2, 2)));
+
+  // A second worker must not overtake the in-flight frame for the same camera.
+  EXPECT_FALSE(wait_until([&] { return !collector.snapshot().empty(); }, 200));
+  EXPECT_EQ(calls.load(), 1);
+  gate.release();
+  ASSERT_TRUE(collector.wait_for(2));
+  const auto results = collector.snapshot();
+  ASSERT_EQ(results.size(), 2U);
+  EXPECT_EQ(results[0].frame_seq, 1U);
+  EXPECT_EQ(results[1].frame_seq, 2U);
+  EXPECT_FLOAT_EQ(results[0].detections[0].score, 1.0F);
+  EXPECT_FLOAT_EQ(results[1].detections[0].score, 2.0F);
+  service.stop();
+}
+
+TEST(InferenceServiceTest, StopFromResultCallbackDoesNotDeadlock) {
+  std::atomic<bool> callback_done{false};
+  InferenceService* service_ptr = nullptr;
+  InferenceServiceOptions options;
+  options.workers = 1;
+  options.on_result = [&](InferenceResult) {
+    if (service_ptr != nullptr) {
+      service_ptr->stop();
+    }
+    callback_done.store(true);
+  };
+
+  InferenceService service(
+      []() {
+        return std::make_unique<MockBackend>(
+            [](const cv::Mat&) { return std::vector<Detection>{}; });
+      },
+      options);
+  service_ptr = &service;
+  service.start();
+  ASSERT_TRUE(service.submit(make_request("cam_a", 1, 1)));
+  EXPECT_TRUE(wait_until([&] { return callback_done.load(); }));
+  EXPECT_TRUE(wait_until([&] { return !service.running(); }));
+  service.stop();
+  EXPECT_FALSE(service.running());
+  EXPECT_FALSE(service.submit(make_request("cam_a", 2, 2)));
+}
+
+TEST(InferenceServiceTest, StartFailureClearsQueueGauge) {
+  MetricsRegistry metrics;
+  std::atomic<int> calls{0};
+  InferenceServiceOptions options;
+  options.workers = 2;
+  options.metrics = &metrics;
+  InferenceService service(
+      [&calls]() -> std::unique_ptr<IDetectorBackend> {
+        if (++calls == 2) {
+          return nullptr;
+        }
+        return std::make_unique<MockBackend>(
+            [](const cv::Mat&) { return std::vector<Detection>{}; });
+      },
+      options);
+  EXPECT_THROW(service.start(), std::runtime_error);
+  EXPECT_FALSE(service.running());
+  ASSERT_TRUE(metrics.gauge("queue_depth").has_value());
+  EXPECT_DOUBLE_EQ(*metrics.gauge("queue_depth"), 0.0);
+  EXPECT_FALSE(service.submit(make_request("cam_a", 1, 1)));
+}
+
 TEST(InferenceServiceTest, ValidatesOptionsAndSupportsRestart) {
   DetectorBackendFactory factory = []() {
     return std::make_unique<MockBackend>(

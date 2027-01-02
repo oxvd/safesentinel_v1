@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -346,6 +347,204 @@ TEST(BaselineServiceTest, SiteHolidaysAreExcludedFromBaselineUpdates) {
   report = service.coverage();
   EXPECT_EQ(report.entries[0].buckets, 1);
   EXPECT_EQ(report.entries[0].samples, 1U);
+  service.stop();
+}
+
+TEST(BaselineServiceTest, RejectsNonFiniteObservations) {
+  TempDb temp("nonfinite");
+  BaselineConfig config = default_config();
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineService service(make_service_options(temp.db(), camera, &now_ms));
+  ASSERT_TRUE(service.start().ok());
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const auto rejected =
+      service.commit_window(make_observation("bay", hash, kEpochMs, 3, nan, 0.1),
+                            kEpochMs + kMinuteMs);
+  EXPECT_TRUE(rejected.empty());
+  const BaselineCoverageReport after_bad = service.coverage();
+  ASSERT_EQ(after_bad.entries.size(), 1U);
+  EXPECT_EQ(after_bad.entries[0].buckets, 0);
+
+  const auto ok = service.commit_window(make_observation("bay", hash, kEpochMs, 3), kEpochMs + kMinuteMs);
+  ASSERT_EQ(ok.size(), 3U);
+  const BaselineCoverageReport report = service.coverage();
+  ASSERT_EQ(report.entries.size(), 1U);
+  EXPECT_EQ(report.entries[0].buckets, 1);
+  EXPECT_EQ(report.entries[0].samples, 1U);
+  service.stop();
+}
+
+TEST(BaselineServiceTest, RetentionPruningInvalidatesInMemoryBuckets) {
+  TempDb temp("prune_memory");
+  BaselineConfig config = default_config();
+  config.warmup_days = 0;
+  config.min_samples_per_bucket = 1;
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineServiceOptions options = make_service_options(temp.db(), camera, &now_ms);
+  options.retention_days = 1;
+  BaselineService service(std::move(options));
+  ASSERT_TRUE(service.start().ok());
+
+  for (int i = 0; i < 3; ++i) {
+    const auto evaluations = service.commit_window(
+        make_observation("bay", hash, kEpochMs + static_cast<std::int64_t>(i) * kMinuteMs, 2),
+        kEpochMs + static_cast<std::int64_t>(i + 1) * kMinuteMs);
+    ASSERT_EQ(evaluations.size(), 3U);
+  }
+  service.flush();
+  BaselineRepo repo(temp.db());
+  BaselineBucketKey key;
+  key.camera_id = "cam_1";
+  key.zone_id = "bay";
+  key.class_name = "person";
+  key.dow_local = 3;  // Thursday 2026-01-01
+  key.hour_local = 0;
+  key.zone_hash = hash;
+  auto before = repo.get_stats(key);
+  ASSERT_TRUE(before.ok() && before.value().has_value());
+  EXPECT_EQ(before.value()->n, 3U);
+
+  // Advance past retention_days=1 (and before daily drift hour 03:00 UTC).
+  now_ms = kEpochMs + 2 * kDayMs + 2 * 3'600'000;
+  service.run_maintenance(now_ms);
+  auto pruned = repo.get_stats(key);
+  ASSERT_TRUE(pruned.ok());
+  EXPECT_FALSE(pruned.value().has_value());
+
+  // The cached bucket must be gone: the next sample starts from n=0.
+  const auto evaluations =
+      service.commit_window(make_observation("bay", hash, kEpochMs, 5), now_ms + kMinuteMs);
+  ASSERT_EQ(evaluations.size(), 3U);
+  for (const auto& evaluation : evaluations) {
+    EXPECT_EQ(evaluation.samples, 0U);
+  }
+  service.flush();
+  auto after = repo.get_stats(key);
+  ASSERT_TRUE(after.ok() && after.value().has_value());
+  EXPECT_EQ(after.value()->n, 1U);
+  service.stop();
+}
+
+TEST(BaselineServiceTest, MetadataReadErrorSkipsObservationWithoutReset) {
+  TempDb temp("meta_error");
+  BaselineConfig config = default_config();
+  BaselineCameraConfig old_camera = make_camera(config, bay_polygon());
+  const std::string old_hash = old_camera.zones[0].zone_hash;
+  BaselineCameraConfig new_camera = make_camera(config, bay_polygon(0.05F));
+  const std::string new_hash = new_camera.zones[0].zone_hash;
+  ASSERT_NE(old_hash, new_hash);
+
+  BaselineRepo repo(temp.db());
+  BaselineBucketKey key;
+  key.camera_id = "cam_1";
+  key.zone_id = "bay";
+  key.class_name = "person";
+  key.dow_local = 3;
+  key.hour_local = 0;
+  key.zone_hash = old_hash;
+  BaselineStatsRow old_stats;
+  old_stats.key = key;
+  old_stats.n = 50;
+  old_stats.count_mean = 2.0;
+  old_stats.updated_at_utc = "2026-01-01T01:00:00.000Z";
+  ASSERT_TRUE(repo.upsert_stats(old_stats).ok());
+  BaselineMetaRow old_meta;
+  old_meta.camera_id = "cam_1";
+  old_meta.zone_id = "bay";
+  old_meta.class_name = "person";
+  old_meta.zone_hash = old_hash;
+  old_meta.first_seen_utc = "2026-01-01T00:00:00.000Z";
+  ASSERT_TRUE(repo.upsert_meta(old_meta).ok());
+  ASSERT_TRUE(repo
+                  .insert_window(BaselineWindowRow{"cam_1", "bay", "person",
+                                                   "2026-01-01T00:00:00.000Z", 2, 0.0, 0.01})
+                  .ok());
+
+  std::int64_t now_ms = kEpochMs;
+  BaselineService service(make_service_options(temp.db(), new_camera, &now_ms));
+  ASSERT_TRUE(service.start().ok());
+
+  // Simulate a transient metadata read failure.
+  ASSERT_TRUE(temp.db().exec("ALTER TABLE baseline_meta RENAME TO baseline_meta_offline").ok());
+  const auto failed = service.commit_window(make_observation("bay", new_hash, kEpochMs, 3),
+                                            kEpochMs + kMinuteMs);
+  EXPECT_TRUE(failed.empty());
+  auto old_stats_after = repo.list_stats("cam_1", "bay", "person", old_hash);
+  ASSERT_TRUE(old_stats_after.ok());
+  EXPECT_EQ(old_stats_after.value().size(), 1U);
+  EXPECT_EQ(old_stats_after.value()[0].n, 50U);
+  auto old_windows = repo.list_windows("cam_1", "bay", "person", "2026-01-01T00:00:00.000Z",
+                                       "2026-01-01T00:02:00.000Z");
+  ASSERT_TRUE(old_windows.ok());
+  EXPECT_EQ(old_windows.value().size(), 1U);
+
+  // Recover and retry: the new hash cold-starts and resets old-hash data.
+  ASSERT_TRUE(temp.db().exec("ALTER TABLE baseline_meta_offline RENAME TO baseline_meta").ok());
+  const auto retried = service.commit_window(
+      make_observation("bay", new_hash, kEpochMs + kMinuteMs, 4), kEpochMs + 2 * kMinuteMs);
+  ASSERT_EQ(retried.size(), 3U);
+  for (const auto& evaluation : retried) {
+    EXPECT_FALSE(evaluation.warmed_up);
+  }
+  service.flush();
+  EXPECT_TRUE(repo.list_stats("cam_1", "bay", "person", old_hash).value().empty());
+  EXPECT_FALSE(repo.get_meta("cam_1", "bay", "person", old_hash).value().has_value());
+  EXPECT_TRUE(repo.get_meta("cam_1", "bay", "person", new_hash).value().has_value());
+  EXPECT_EQ(repo.list_stats("cam_1", "bay", "person", new_hash).value().size(), 1U);
+  service.stop();
+}
+
+TEST(BaselineServiceTest, ReconfigurePreservesUnflushedDataWhenFlushFails) {
+  TempDb temp("reconfigure_dirty");
+  BaselineConfig config = default_config();
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineService service(make_service_options(temp.db(), camera, &now_ms));
+  ASSERT_TRUE(service.start().ok());
+  const auto evaluations =
+      service.commit_window(make_observation("bay", hash, kEpochMs, 3), kEpochMs + kMinuteMs);
+  ASSERT_EQ(evaluations.size(), 3U);
+
+  ASSERT_TRUE(
+      temp.db()
+          .exec("CREATE TRIGGER fail_stats_ins BEFORE INSERT ON stats_hourly BEGIN "
+                "SELECT RAISE(ABORT, 'injected'); END;")
+          .ok());
+  ASSERT_TRUE(
+      temp.db()
+          .exec("CREATE TRIGGER fail_stats_upd BEFORE UPDATE ON stats_hourly BEGIN "
+                "SELECT RAISE(ABORT, 'injected'); END;")
+          .ok());
+  ASSERT_TRUE(
+      temp.db()
+          .exec("CREATE TRIGGER fail_win_ins BEFORE INSERT ON baseline_windows BEGIN "
+                "SELECT RAISE(ABORT, 'injected'); END;")
+          .ok());
+
+  // Reconfigure attempts a flush; it fails, so dirty state must survive.
+  service.reconfigure(config, 400, {{"cam_1", camera}}, "UTC");
+  BaselineRepo repo(temp.db());
+  EXPECT_TRUE(repo.list_stats("cam_1", "bay", "person", hash).value().empty());
+
+  ASSERT_TRUE(temp.db()
+                  .exec("DROP TRIGGER fail_stats_ins; DROP TRIGGER fail_stats_upd; "
+                        "DROP TRIGGER fail_win_ins;")
+                  .ok());
+  service.flush();
+  auto stats = repo.list_stats("cam_1", "bay", "person", hash);
+  ASSERT_TRUE(stats.ok());
+  ASSERT_EQ(stats.value().size(), 1U);
+  EXPECT_EQ(stats.value()[0].n, 1U);
+  auto windows = repo.list_windows("cam_1", "bay", "person", "2026-01-01T00:00:00.000Z",
+                                   "2026-01-01T00:01:00.000Z");
+  ASSERT_TRUE(windows.ok());
+  EXPECT_EQ(windows.value().size(), 1U);
   service.stop();
 }
 

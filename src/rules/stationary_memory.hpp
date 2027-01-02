@@ -10,6 +10,11 @@ namespace sentinel::rules {
 // Keyed by a coarse anchor grid cell (default 0.03 frame width) + class id so
 // a stationary vehicle keeps accumulating when the tracker drops its track and
 // re-detects it. One instance per stationary rule; not thread-safe.
+struct StationaryObservation {
+  double stationary_seconds = 0.0;
+  std::uint64_t speed_samples = 0;
+};
+
 class StationaryMemory {
  public:
   explicit StationaryMemory(float cell_size_norm = 0.03F, double max_gap_seconds = 30.0);
@@ -24,6 +29,12 @@ class StationaryMemory {
   double observe(float anchor_x, float anchor_y, int class_id, std::uint64_t track_id,
                  std::int64_t now_mono_ms, bool slow, double track_stationary_seconds,
                  bool allow_track_break_continuation);
+  // Same as observe(), also reporting how many slow speed samples have been
+  // accumulated for the entry (used by R3 min_speed_samples gating).
+  StationaryObservation observe_samples(float anchor_x, float anchor_y, int class_id,
+                                        std::uint64_t track_id, std::int64_t now_mono_ms,
+                                        bool slow, double track_stationary_seconds,
+                                        bool allow_track_break_continuation);
 
   void clear();
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
@@ -39,6 +50,7 @@ class StationaryMemory {
     std::uint64_t track_id = 0;
     std::int64_t last_seen_mono_ms = 0;
     double accumulated_seconds = 0.0;
+    std::uint64_t speed_samples = 0;
   };
 
   float cell_size_ = 0.03F;

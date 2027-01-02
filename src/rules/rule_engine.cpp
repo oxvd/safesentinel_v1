@@ -492,6 +492,9 @@ void RuleEngine::advance(RuleRuntime& runtime, Instance& instance, const RuleSig
       instance.last_update_emit_mono_ms = now_mono;
       instance.hits.clear();
       instance.hits.push_back(now_mono);
+      // The rotated event starts fresh confidence statistics with the current
+      // frame only instead of carrying the previous event's samples.
+      apply_signal(true);
       recompute_score();
       events.push_back(make_event(RuleEventKind::confirmed, runtime, instance, now_utc));
       return;
@@ -538,6 +541,9 @@ std::vector<RuleEvent> RuleEngine::process(const RuleFrameInput& input) {
     std::map<std::string, RuleSignal> signals;
     if (schedule_active) {
       signals = evaluate_signals(runtime, input);
+    } else {
+      // Schedule-inactive intervals must not accrue evaluator dwell timers.
+      runtime.evaluator->reset_state();
     }
     for (auto& [key, instance] : runtime.instances) {
       const auto signal_it = signals.find(key);
@@ -585,6 +591,7 @@ std::vector<RuleEvent> RuleEngine::shutdown(std::int64_t now_mono_ms, std::int64
       }
     }
     runtime.instances.clear();
+    runtime.evaluator->reset_state();
   }
   zone_cooldowns_.clear();
   rule_cooldowns_.clear();

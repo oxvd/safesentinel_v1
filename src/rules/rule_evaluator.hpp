@@ -33,6 +33,10 @@ class RuleEvaluator {
 
   [[nodiscard]] virtual std::string_view type() const noexcept = 0;
   [[nodiscard]] virtual RuleSignal evaluate(const RuleContext& context) const = 0;
+  // Clears evaluator-owned per-rule memory (stationary accumulator, pair/
+  // crowding dwell timers) on shutdown or schedule-inactive intervals so
+  // stale dwell never spans inactive periods or engine restarts.
+  virtual void reset_state() {}
 
  protected:
   RuleEvaluator() = default;

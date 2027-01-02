@@ -16,6 +16,7 @@
 
 #include "alert/alert_payload.hpp"
 #include "alert/http_client.hpp"
+#include "core/crypto.hpp"
 #include "core/logging.hpp"
 #include "core/metrics.hpp"
 #include "core/redact.hpp"
@@ -33,6 +34,7 @@ using nlohmann::json;
 constexpr std::int64_t kHourMs = 3'600'000;
 constexpr std::int64_t kOutboxRetentionMs = 90LL * 86'400'000LL;
 constexpr std::int64_t kTelegramMinIntervalMs = 1000;
+constexpr std::int64_t kClaimLeaseMs = 120'000;
 
 std::string strip_url_secrets(std::string_view url) {
   // Keep scheme://host/path for diagnostics; drop query and fragment.
@@ -68,8 +70,15 @@ struct AlertDispatcher::Impl {
     active_config = std::make_shared<AlertRuntimeConfig>(std::move(options.config));
     site_name = options.site_name;
     site_timezone = options.site_timezone;
+    const auto random = core::crypto::random_hex(8);
+    claim_owner = random ? "dispatcher-" + random.value()
+                         : "dispatcher-" + std::to_string(static_cast<unsigned long long>(
+                                               std::chrono::steady_clock::now()
+                                                   .time_since_epoch()
+                                                   .count()));
   }
 
+  std::string claim_owner;
   AlertDispatcherOptions options;
   mutable std::mutex config_mutex;
   std::shared_ptr<const AlertRuntimeConfig> active_config;
@@ -387,7 +396,9 @@ struct AlertDispatcher::Impl {
     }
     const std::int64_t now_ms = now_utc();
     const std::string now_utc_text = core::format_utc_ms(now_ms);
-    const auto due = options.alert_repo->list_due(now_utc_text, options.batch_size);
+    const std::string lease_until_text = core::format_utc_ms(now_ms + kClaimLeaseMs);
+    const auto due = options.alert_repo->claim_due(claim_owner, now_utc_text, lease_until_text,
+                                                   options.batch_size);
     if (!due) {
       log_warn("cannot poll alert outbox", {{"detail", due.error().describe()}});
       return 0;
@@ -410,7 +421,14 @@ struct AlertDispatcher::Impl {
       }
       if (channel->type == ChannelType::telegram &&
           now_mono() < telegram_next_mono_ms.load(std::memory_order_relaxed)) {
-        continue;  // global Telegram 1 msg/s rate limit; stays pending
+        // Global Telegram 1 msg/s rate limit; release the claim so the row is
+        // immediately due on the next poll.
+        const Status released = options.alert_repo->release_claim(alert.id, now_utc_text);
+        if (!released) {
+          log_warn("cannot release alert claim",
+                   {{"alert_id", alert.id}, {"detail", released.error().describe()}});
+        }
+        continue;
       }
       const auto fetched = options.event_repo->get(alert.event_id);
       if (!fetched || !fetched.value().has_value()) {

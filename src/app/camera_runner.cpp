@@ -285,6 +285,7 @@ void CameraRunner::run() {
       vision::InferenceService* active_inference = options_.inference_service;
       std::string active_timezone = options_.site_timezone;
       bool inference_in_flight = false;
+      std::uint64_t pipeline_generation = 0;
       std::uint64_t analysis_seq = 0;
       std::int64_t last_timeline_ms = 0;
       std::int64_t last_preview_mono_ms = -1'000'000;
@@ -297,6 +298,12 @@ void CameraRunner::run() {
         }
         for (vision::InferenceResult& result : options_.inference_router->drain(config_.id)) {
           inference_in_flight = false;
+          // A result produced for a pipeline configuration that has since
+          // been replaced is drained (releasing the in-flight slot) but never
+          // applied to the new pipeline state.
+          if (result.generation != pipeline_generation) {
+            continue;
+          }
           if (result.failed) {
             metrics_->increment("inference_failures", labels, 1);
             if (logger_ != nullptr) {
@@ -464,7 +471,11 @@ void CameraRunner::run() {
                                                           options_.baseline_service);
               sampler = std::make_unique<media::FrameSampler>(active_config->analysis_fps,
                                                               active_config->evidence_fps);
-              inference_in_flight = false;
+              // Keep any in-flight request counted; its result belongs to the
+              // old generation and is discarded when drained. This prevents
+              // overlapping submissions and stale detections in the new
+              // pipeline.
+              ++pipeline_generation;
               if (logger_ != nullptr) {
                 logger_->info("vision", "camera pipeline reconfigured",
                               {{"camera_id", config_.id}});
@@ -538,6 +549,7 @@ void CameraRunner::run() {
               request.frame_seq = ++analysis_seq;
               request.frame = prepared.analysis;
               request.timestamp_mono_ms = timeline_ms;
+              request.generation = pipeline_generation;
               if (active_inference->submit(std::move(request))) {
                 inference_in_flight = true;
               }

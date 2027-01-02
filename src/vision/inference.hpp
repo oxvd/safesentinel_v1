@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <opencv2/core/mat.hpp>
@@ -25,6 +26,9 @@ struct InferenceRequest {
   std::uint64_t frame_seq = 0;
   cv::Mat frame;  // BGR analysis frame
   std::int64_t timestamp_mono_ms = 0;
+  // Caller-assigned pipeline generation (camera reconfigure increments it so
+  // stale in-flight results can be discarded).
+  std::uint64_t generation = 0;
 };
 
 struct InferenceResult {
@@ -34,6 +38,7 @@ struct InferenceResult {
   std::vector<Detection> detections;
   bool failed = false;
   std::string error;
+  std::uint64_t generation = 0;
 };
 
 using InferenceCallback = std::function<void(InferenceResult)>;
@@ -77,18 +82,26 @@ class InferenceService {
   [[nodiscard]] bool running() const;
 
  private:
-  void worker_loop(std::unique_ptr<IDetectorBackend> backend);
+  void worker_loop(std::unique_ptr<IDetectorBackend> backend, std::uint64_t generation);
   void update_queue_gauge_locked() const;
+  bool has_eligible_locked() const;
+  std::string take_eligible_locked();
 
   DetectorBackendFactory backend_factory_;
   InferenceServiceOptions options_;
+  mutable std::mutex lifecycle_mutex_;  // serializes start()/stop() transitions
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<std::string> order_;  // round-robin pending camera ids
   std::unordered_map<std::string, InferenceRequest> pending_;
+  // At most one request per camera is executing in a worker; further pending
+  // frames wait in pending_ so per-camera results stay in frame order even
+  // with multiple workers.
+  std::unordered_set<std::string> in_flight_;
   std::vector<std::thread> workers_;
   bool running_ = false;
   bool stopping_ = false;
+  std::uint64_t run_generation_ = 0;
   std::uint64_t dropped_count_ = 0;
   std::uint64_t processed_count_ = 0;
   std::uint64_t failed_count_ = 0;

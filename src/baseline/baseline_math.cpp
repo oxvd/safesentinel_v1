@@ -16,6 +16,9 @@ double clamp01(double value) noexcept {
 }  // namespace
 
 void WelfordStats::update(double value) noexcept {
+  if (!std::isfinite(value)) {
+    return;
+  }
   ++n;
   const double delta = value - mean;
   mean += delta / static_cast<double>(n);
@@ -39,6 +42,10 @@ BaselineScore score_baseline(double observed, const WelfordStats& stats,
                              const BaselineConfig& config, double min_absolute_delta,
                              bool warmed_up) noexcept {
   BaselineScore result;
+  if (!std::isfinite(observed) || !std::isfinite(stats.mean) ||
+      !std::isfinite(stats.m2)) {
+    return result;
+  }
   result.delta = observed - stats.mean;
   result.sigma = effective_sigma(stats, config);
   if (result.sigma > 0.0) {
@@ -62,18 +69,31 @@ std::map<std::string, double> default_min_absolute_deltas(const BaselineConfig& 
 }
 
 double ewma_mean_update(double previous_mean, double recent_mean, double alpha) noexcept {
-  const double clamped_alpha = std::clamp(alpha, 0.0, 1.0);
+  if (!std::isfinite(previous_mean)) {
+    return std::isfinite(recent_mean) ? recent_mean : 0.0;
+  }
+  if (!std::isfinite(recent_mean)) {
+    return previous_mean;
+  }
+  const double safe_alpha = std::isfinite(alpha) ? alpha : 0.0;
+  const double clamped_alpha = std::clamp(safe_alpha, 0.0, 1.0);
   return (1.0 - clamped_alpha) * previous_mean + clamped_alpha * recent_mean;
 }
 
 double ewma_m2_update(double previous_m2, double recent_variance, std::uint64_t n,
                       double alpha) noexcept {
+  if (!std::isfinite(previous_m2) || previous_m2 < 0.0) {
+    previous_m2 = 0.0;
+  }
+  const double safe_variance =
+      std::isfinite(recent_variance) ? std::max(0.0, recent_variance) : 0.0;
   const double count = n > 1 ? static_cast<double>(n - 1) : 1.0;
-  const double target = std::max(0.0, recent_variance) * count;
+  const double target = safe_variance * count;
   if (previous_m2 <= 0.0) {
     return target;
   }
-  const double clamped_alpha = std::clamp(alpha, 0.0, 1.0);
+  const double safe_alpha = std::isfinite(alpha) ? alpha : 0.0;
+  const double clamped_alpha = std::clamp(safe_alpha, 0.0, 1.0);
   double proposed = previous_m2 + clamped_alpha * (target - previous_m2);
   const double max_delta = 0.2 * previous_m2;
   proposed = std::clamp(proposed, previous_m2 - max_delta, previous_m2 + max_delta);

@@ -212,6 +212,14 @@ CREATE TABLE baseline_meta (
 );
 )SQL";
 
+// Outbox claim/lease columns so multiple dispatcher processes/threads cannot
+// deliver the same alert row concurrently. Expired leases are reclaimable.
+constexpr std::string_view kAlertClaimsV3Sql = R"SQL(
+ALTER TABLE alerts ADD COLUMN claimed_by TEXT;
+ALTER TABLE alerts ADD COLUMN claimed_until_utc TEXT;
+CREATE INDEX idx_alerts_claim ON alerts(status, claimed_until_utc, next_attempt_at_utc);
+)SQL";
+
 Status validate_migrations(const std::vector<Migration>& migrations) {
   for (std::size_t i = 0; i < migrations.size(); ++i) {
     const Migration& migration = migrations[i];
@@ -264,6 +272,7 @@ const std::vector<Migration>& schema_migrations() {
   static const std::vector<Migration> migrations = {
       Migration{1, "initial_schema_v1", kInitialSchemaV1Sql},
       Migration{2, "baseline_meta_v2", kBaselineMetaV2Sql},
+      Migration{3, "alert_claims_v3", kAlertClaimsV3Sql},
   };
   return migrations;
 }

@@ -227,9 +227,9 @@ class StationaryEvaluator final : public RuleEvaluator {
         break;
       }
     }
-    const bool use_world = context.homography != nullptr;
+    bool use_world = false;
     double speed = static_cast<double>(track.speed_norm);
-    if (use_world) {
+    if (context.homography != nullptr) {
       const auto& trajectory = track.trajectory;
       if (trajectory.size() >= 2) {
         const auto& previous = trajectory[trajectory.size() - 2];
@@ -240,7 +240,11 @@ class StationaryEvaluator final : public RuleEvaluator {
           const auto distance = context.homography->distance_m(
               geom::Vec2{previous.x, previous.y}, geom::Vec2{current.x, current.y});
           if (distance.has_value()) {
+            // World speed is compared only against the world threshold; when
+            // it cannot be computed we fall back consistently to normalized
+            // speed vs the normalized threshold.
             speed = *distance / dt;
+            use_world = true;
           }
         }
       }
@@ -248,26 +252,29 @@ class StationaryEvaluator final : public RuleEvaluator {
     const double max_speed =
         use_world ? params_.max_speed_world_mps : static_cast<double>(params_.max_speed_norm);
     const bool slow = !zone_id.empty() && speed <= max_speed + 1e-9;
-    const double stationary_seconds =
-        memory_.observe(static_cast<float>(anchor.x), static_cast<float>(anchor.y),
-                        track.class_id, track.id, context.now_mono_ms, slow,
-                        track.stationary_seconds, params_.allow_track_break_continuation);
+    const StationaryObservation observation =
+        memory_.observe_samples(static_cast<float>(anchor.x), static_cast<float>(anchor.y),
+                                track.class_id, track.id, context.now_mono_ms, slow,
+                                track.stationary_seconds, params_.allow_track_break_continuation);
     if (!slow) {
       return signal;
     }
     if (track.age_seconds + 1e-9 < params_.min_track_age_seconds) {
       return signal;
     }
-    if (track.hits < static_cast<std::uint64_t>(params_.min_speed_samples)) {
+    const std::uint64_t min_speed_samples =
+        static_cast<std::uint64_t>(std::max(0, params_.min_speed_samples));
+    if (observation.speed_samples < min_speed_samples) {
       return signal;
     }
-    if (stationary_seconds + 1e-9 < params_.min_dwell_seconds) {
+    if (observation.stationary_seconds + 1e-9 < params_.min_dwell_seconds) {
       return signal;
     }
     signal.matched = true;
     signal.zone_id = zone_id;
     signal.metrics = nlohmann::json{
-        {"stationary_seconds", stationary_seconds},
+        {"stationary_seconds", observation.stationary_seconds},
+        {"speed_samples", observation.speed_samples},
         {"current_speed", speed},
         {"mean_speed_during_stationary", speed},
         {"threshold_speed", max_speed},
@@ -275,9 +282,11 @@ class StationaryEvaluator final : public RuleEvaluator {
         {"anchor", nlohmann::json::array({anchor.x, anchor.y})},
         {"zone_id", zone_id}};
     signal.reason = "track " + track.class_name + " stationary in zone '" + zone_id + "' for " +
-                    format_seconds(stationary_seconds) + "s";
+                    format_seconds(observation.stationary_seconds) + "s";
     return signal;
   }
+
+  void reset_state() override { memory_.clear(); }
 
  private:
   RuleParams params_;
@@ -316,9 +325,13 @@ class WrongDirectionEvaluator final : public RuleEvaluator {
     const geom::Vec2 velocity{static_cast<double>(track.velocity_x),
                               static_cast<double>(track.velocity_y)};
     double distance_travelled = 0.0;
-    if (!track.trajectory.empty()) {
-      distance_travelled =
-          std::hypot(anchor.x - track.trajectory.front().x, anchor.y - track.trajectory.front().y);
+    if (track.trajectory.size() >= 2) {
+      const auto& trajectory = track.trajectory;
+      for (std::size_t i = 1; i < trajectory.size(); ++i) {
+        distance_travelled +=
+            std::hypot(static_cast<double>(trajectory[i].x) - trajectory[i - 1].x,
+                       static_cast<double>(trajectory[i].y) - trajectory[i - 1].y);
+      }
     }
     if (distance_travelled + 1e-9 < params.min_distance_norm) {
       return signal;
@@ -471,6 +484,8 @@ class ProximityEvaluator final : public RuleEvaluator {
     return signal;
   }
 
+  void reset_state() override { pair_since_.clear(); }
+
  private:
   RuleParams params_;
   std::vector<std::string> target_classes_;
@@ -491,6 +506,9 @@ class CrowdingEvaluator final : public RuleEvaluator {
     }
     const RuleDefinition& rule = *context.rule;
     const RuleParams& params = rule.params;
+    if (params.max_count <= 0) {
+      return signal;
+    }
     signal.subject_key = "zone:" + context.zone_id;
     signal.zone_id = context.zone_id;
     const ZoneRuleView* zone = find_zone(context, context.zone_id);
@@ -542,6 +560,8 @@ class CrowdingEvaluator final : public RuleEvaluator {
                     "' for " + format_seconds(dwell) + "s";
     return signal;
   }
+
+  void reset_state() override { since_.clear(); }
 
  private:
   mutable std::map<std::string, std::int64_t> since_;
@@ -626,7 +646,8 @@ class BaselineAnomalyEvaluator final : public RuleEvaluator {
       return signal;
     }
     const BaselineEvaluation& baseline = *context.baseline;
-    signal.subject_key = "zone:" + context.zone_id + ":" + baseline.metric;
+    signal.subject_key =
+        "zone:" + context.zone_id + ":" + baseline.class_name + ":" + baseline.metric;
     signal.zone_id = context.zone_id;
     if (params_.metric != "any" && params_.metric != baseline.metric) {
       return signal;

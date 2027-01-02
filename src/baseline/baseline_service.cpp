@@ -221,11 +221,11 @@ const BaselineCameraConfig* BaselineService::find_camera_locked(
   return it != options_.cameras.end() ? &it->second : nullptr;
 }
 
-BaselineService::GroupState& BaselineService::ensure_group_locked(const GroupKey& key,
+BaselineService::GroupState* BaselineService::ensure_group_locked(const GroupKey& key,
                                                                    std::int64_t first_seen_ms) {
   const auto found = groups_.find(key);
   if (found != groups_.end()) {
-    return found->second;
+    return &found->second;
   }
   GroupState group;
   bool meta_found = false;
@@ -238,7 +238,9 @@ BaselineService::GroupState& BaselineService::ensure_group_locked(const GroupKey
                 {"zone_id", key.zone_id},
                 {"class_name", key.class_name},
                 {"detail", meta.error().describe()}});
-    } else if (meta.value().has_value()) {
+      return nullptr;
+    }
+    if (meta.value().has_value()) {
       group.meta = *meta.value();
       meta_found = true;
     }
@@ -253,7 +255,31 @@ BaselineService::GroupState& BaselineService::ensure_group_locked(const GroupKey
                   {"zone_id", key.zone_id},
                   {"class_name", key.class_name},
                   {"detail", dropped.error().describe()}});
+        return nullptr;
       }
+      // Drop in-memory state for other hashes of this zone/class (including
+      // any unflushed data retained across a failed flush) to match the DB
+      // reset performed above.
+      for (auto it = groups_.begin(); it != groups_.end();) {
+        const GroupKey& existing = it->first;
+        if (existing.camera_id == key.camera_id && existing.zone_id == key.zone_id &&
+            existing.class_name == key.class_name &&
+            existing.zone_hash != key.zone_hash) {
+          dirty_buckets_.erase(existing);
+          dirty_meta_.erase(existing);
+          it = groups_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      pending_windows_.erase(
+          std::remove_if(pending_windows_.begin(), pending_windows_.end(),
+                         [&key](const BaselineWindowRow& row) {
+                           return row.camera_id == key.camera_id &&
+                                  row.zone_id == key.zone_id &&
+                                  row.class_name == key.class_name;
+                         }),
+          pending_windows_.end());
     }
     const auto stats = repo_->list_stats(key.camera_id, key.zone_id, key.class_name,
                                          key.zone_hash);
@@ -263,10 +289,10 @@ BaselineService::GroupState& BaselineService::ensure_group_locked(const GroupKey
                 {"zone_id", key.zone_id},
                 {"class_name", key.class_name},
                 {"detail", stats.error().describe()}});
-    } else {
-      for (BaselineStatsRow row : stats.value()) {
-        group.buckets[{row.key.dow_local, row.key.hour_local}] = std::move(row);
-      }
+      return nullptr;
+    }
+    for (BaselineStatsRow row : stats.value()) {
+      group.buckets[{row.key.dow_local, row.key.hour_local}] = std::move(row);
     }
   }
   if (!meta_found) {
@@ -279,7 +305,7 @@ BaselineService::GroupState& BaselineService::ensure_group_locked(const GroupKey
     dirty_meta_.insert(key);
   }
   auto inserted = groups_.emplace(key, std::move(group));
-  return inserted.first->second;
+  return &inserted.first->second;
 }
 
 std::vector<rules::BaselineEvaluation> BaselineService::commit_window_locked(
@@ -287,6 +313,15 @@ std::vector<rules::BaselineEvaluation> BaselineService::commit_window_locked(
   std::vector<rules::BaselineEvaluation> evaluations;
   if (observation.camera_id.empty() || observation.zone_id.empty() ||
       observation.class_name.empty() || observation.zone_hash.empty()) {
+    return evaluations;
+  }
+  if (observation.object_count < 0 ||
+      !std::isfinite(observation.max_dwell_seconds) ||
+      !std::isfinite(observation.mean_speed)) {
+    log_warn(options_.logger, "ignoring invalid baseline observation",
+             {{"camera_id", observation.camera_id},
+              {"zone_id", observation.zone_id},
+              {"class_name", observation.class_name}});
     return evaluations;
   }
   const BaselineCameraConfig* camera = find_camera_locked(observation.camera_id);
@@ -328,7 +363,11 @@ std::vector<rules::BaselineEvaluation> BaselineService::commit_window_locked(
 
   const GroupKey group_key{observation.camera_id, observation.zone_id,
                            observation.class_name, observation.zone_hash};
-  GroupState& group = ensure_group_locked(group_key, window_start_ms);
+  GroupState* const group_ptr = ensure_group_locked(group_key, window_start_ms);
+  if (group_ptr == nullptr) {
+    return evaluations;
+  }
+  GroupState& group = *group_ptr;
 
   std::int64_t elapsed_ms = -1;
   if (const auto first_seen = core::parse_utc_ms(group.meta.first_seen_utc)) {
@@ -446,10 +485,24 @@ void BaselineService::reconfigure(BaselineConfig config, int retention_days,
   options_.retention_days = retention_days;
   options_.cameras = std::move(cameras);
   options_.site_timezone = std::move(site_timezone);
-  groups_.clear();
-  dirty_buckets_.clear();
-  dirty_meta_.clear();
-  pending_windows_.clear();
+  const bool has_unflushed =
+      !dirty_buckets_.empty() || !dirty_meta_.empty() || !pending_windows_.empty();
+  if (!has_unflushed) {
+    groups_.clear();
+  } else {
+    // Flush failed: keep dirty groups and queued windows so a later flush can
+    // retry instead of silently dropping observations.
+    for (auto it = groups_.begin(); it != groups_.end();) {
+      const bool dirty =
+          dirty_buckets_.find(it->first) != dirty_buckets_.end() ||
+          dirty_meta_.find(it->first) != dirty_meta_.end();
+      if (!dirty) {
+        it = groups_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
 }
 
 BaselineCoverageReport BaselineService::coverage() {
@@ -608,6 +661,33 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
     if (!pruned_stats) {
       log_warn(options_.logger, "cannot prune baseline statistics",
                {{"detail", pruned_stats.error().describe()}});
+    } else {
+      // Keep the in-memory cache consistent with the pruned DB rows so stale
+      // buckets cannot be folded into and resurrected by a later flush.
+      for (auto group_it = groups_.begin(); group_it != groups_.end();) {
+        auto& buckets = group_it->second.buckets;
+        for (auto bucket_it = buckets.begin(); bucket_it != buckets.end();) {
+          if (bucket_it->second.updated_at_utc < stats_cutoff) {
+            auto dirty_it = dirty_buckets_.find(group_it->first);
+            if (dirty_it != dirty_buckets_.end()) {
+              dirty_it->second.erase(bucket_it->first);
+              if (dirty_it->second.empty()) {
+                dirty_buckets_.erase(dirty_it);
+              }
+            }
+            bucket_it = buckets.erase(bucket_it);
+          } else {
+            ++bucket_it;
+          }
+        }
+        if (buckets.empty() &&
+            dirty_meta_.find(group_it->first) == dirty_meta_.end() &&
+            dirty_buckets_.find(group_it->first) == dirty_buckets_.end()) {
+          group_it = groups_.erase(group_it);
+        } else {
+          ++group_it;
+        }
+      }
     }
   }
 

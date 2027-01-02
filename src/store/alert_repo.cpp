@@ -12,7 +12,7 @@ namespace {
 constexpr const char* kSelectColumns =
     "id, event_id, channel_id, purpose, idempotency_key, destination, payload_summary, status, "
     "attempts, max_attempts, next_attempt_at_utc, last_error, http_status, created_at_utc, "
-    "sent_at_utc, updated_at_utc";
+    "sent_at_utc, updated_at_utc, claimed_by, claimed_until_utc";
 
 std::optional<std::string> read_optional_text(const Statement& statement, int index) {
   if (statement.column_is_null(index)) {
@@ -49,6 +49,8 @@ AlertRecord read_record(const Statement& statement) {
   record.created_at_utc = statement.column_text(13);
   record.sent_at_utc = read_optional_text(statement, 14);
   record.updated_at_utc = statement.column_text(15);
+  record.claimed_by = read_optional_text(statement, 16);
+  record.claimed_until_utc = read_optional_text(statement, 17);
   return record;
 }
 
@@ -148,6 +150,7 @@ Result<std::vector<AlertRecord>> AlertRepo::list_due(std::string_view now_utc,
       std::string("SELECT ") + kSelectColumns +
       " FROM alerts WHERE status IN ('pending','failed_retryable') "
       "AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?1) "
+      "AND (claimed_until_utc IS NULL OR claimed_until_utc <= ?1) "
       "ORDER BY COALESCE(next_attempt_at_utc, '') ASC, id ASC LIMIT ?2");
   if (!statement) {
     return statement.error();
@@ -167,6 +170,74 @@ Result<std::vector<AlertRecord>> AlertRepo::list_due(std::string_view now_utc,
     records.push_back(read_record(statement.value()));
   }
   return records;
+}
+
+Result<std::vector<AlertRecord>> AlertRepo::claim_due(std::string_view owner_id,
+                                                      std::string_view now_utc,
+                                                      std::string_view lease_until_utc,
+                                                      std::size_t limit) const {
+  if (!db_->is_open()) {
+    return Error{ErrorCode::db_error, "database connection is not open", "alert_repo"};
+  }
+  if (owner_id.empty() || now_utc.empty() || lease_until_utc.empty()) {
+    return Error{ErrorCode::invalid_argument,
+                 "claim_due requires owner_id, now_utc and lease_until_utc", "alert_repo"};
+  }
+  const std::int64_t bound_limit = static_cast<std::int64_t>(limit == 0 ? 1 : limit);
+  Result<Statement> statement = db_->prepare(
+      std::string("UPDATE alerts SET claimed_by = ?1, claimed_until_utc = ?3, "
+                  "updated_at_utc = ?2 WHERE id IN ("
+                  "SELECT id FROM alerts WHERE status IN ('pending','failed_retryable') "
+                  "AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?2) "
+                  "AND (claimed_until_utc IS NULL OR claimed_until_utc <= ?2) "
+                  "ORDER BY COALESCE(next_attempt_at_utc, '') ASC, id ASC LIMIT ?4) "
+                  "RETURNING ") +
+      kSelectColumns);
+  if (!statement) {
+    return statement.error();
+  }
+  Statement& stmt = statement.value();
+  stmt.bind(1, owner_id);
+  stmt.bind(2, now_utc);
+  stmt.bind(3, lease_until_utc);
+  stmt.bind(4, bound_limit);
+  std::vector<AlertRecord> records;
+  for (;;) {
+    bool has_row = false;
+    Status stepped = stmt.step(has_row);
+    if (!stepped) {
+      return stepped.error();
+    }
+    if (!has_row) {
+      break;
+    }
+    records.push_back(read_record(stmt));
+  }
+  std::sort(records.begin(), records.end(), [](const AlertRecord& a, const AlertRecord& b) {
+    const std::string a_next = a.next_attempt_at_utc.value_or("");
+    const std::string b_next = b.next_attempt_at_utc.value_or("");
+    if (a_next != b_next) {
+      return a_next < b_next;
+    }
+    return a.id < b.id;
+  });
+  return records;
+}
+
+Status AlertRepo::release_claim(std::int64_t id, std::string_view updated_at_utc) const {
+  if (!db_->is_open()) {
+    return Status::error(ErrorCode::db_error, "database connection is not open", "alert_repo");
+  }
+  Result<Statement> statement = db_->prepare(
+      "UPDATE alerts SET claimed_by = NULL, claimed_until_utc = NULL, updated_at_utc = ?2 "
+      "WHERE id = ?1 RETURNING id");
+  if (!statement) {
+    return Status::error(statement.error().code, statement.error().message,
+                         statement.error().context);
+  }
+  statement.value().bind(1, id);
+  statement.value().bind(2, updated_at_utc);
+  return require_row(statement.value(), id);
 }
 
 Result<std::optional<AlertRecord>> AlertRepo::get(std::int64_t id) const {
@@ -205,8 +276,8 @@ Status AlertRepo::record_attempt(std::int64_t id, std::string_view status, int a
   }
   Result<Statement> statement = db_->prepare(
       "UPDATE alerts SET status = ?2, attempts = ?3, next_attempt_at_utc = ?4, last_error = ?5, "
-      "http_status = ?6, sent_at_utc = COALESCE(?7, sent_at_utc), updated_at_utc = ?8 "
-      "WHERE id = ?1 RETURNING id");
+      "http_status = ?6, sent_at_utc = COALESCE(?7, sent_at_utc), updated_at_utc = ?8, "
+      "claimed_by = NULL, claimed_until_utc = NULL WHERE id = ?1 RETURNING id");
   if (!statement) {
     return Status::error(statement.error().code, statement.error().message,
                          statement.error().context);
@@ -238,8 +309,8 @@ Status AlertRepo::set_status(std::int64_t id, std::string_view status,
                          "alert_repo");
   }
   Result<Statement> statement = db_->prepare(
-      "UPDATE alerts SET status = ?2, last_error = ?3, updated_at_utc = ?4 "
-      "WHERE id = ?1 RETURNING id");
+      "UPDATE alerts SET status = ?2, last_error = ?3, updated_at_utc = ?4, "
+      "claimed_by = NULL, claimed_until_utc = NULL WHERE id = ?1 RETURNING id");
   if (!statement) {
     return Status::error(statement.error().code, statement.error().message,
                          statement.error().context);
@@ -350,7 +421,8 @@ Status AlertRepo::requeue(std::int64_t id, std::string_view now_utc) const {
     return Status::error(ErrorCode::db_error, "database connection is not open", "alert_repo");
   }
   Result<Statement> statement = db_->prepare(
-      "UPDATE alerts SET status = 'pending', next_attempt_at_utc = ?2, updated_at_utc = ?2 "
+      "UPDATE alerts SET status = 'pending', attempts = 0, next_attempt_at_utc = ?2, "
+      "updated_at_utc = ?2, claimed_by = NULL, claimed_until_utc = NULL "
       "WHERE id = ?1 RETURNING id");
   if (!statement) {
     return Status::error(statement.error().code, statement.error().message,
@@ -407,8 +479,9 @@ Result<int> AlertRepo::purge_older_than(std::string_view cutoff_utc) const {
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "alert_repo"};
   }
-  Result<Statement> statement =
-      db_->prepare("DELETE FROM alerts WHERE created_at_utc < ?1 RETURNING id");
+  Result<Statement> statement = db_->prepare(
+      "DELETE FROM alerts WHERE created_at_utc < ?1 AND status NOT IN "
+      "('pending','failed_retryable') RETURNING id");
   if (!statement) {
     return statement.error();
   }

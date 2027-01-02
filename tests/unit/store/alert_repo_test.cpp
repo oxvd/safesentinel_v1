@@ -220,13 +220,22 @@ TEST(AlertRepoTest, CountsRuleNotificationsAndPurgesOldRows) {
   EXPECT_EQ(later.value(), 0);
 
   AlertRecord old_row = make_alert("evt_2", "telegram_old");
+  old_row.status = "sent";
   old_row.created_at_utc = "2025-01-01T00:00:00.000Z";
   old_row.updated_at_utc = "2025-01-01T00:00:00.000Z";
   ASSERT_TRUE(repo.enqueue(old_row).ok());
+  AlertRecord old_pending = make_alert("evt_3", "telegram_old_pending");
+  old_pending.created_at_utc = "2025-01-01T00:00:00.000Z";
+  old_pending.updated_at_utc = "2025-01-01T00:00:00.000Z";
+  const auto old_pending_id = repo.enqueue(old_pending);
+  ASSERT_TRUE(old_pending_id.ok());
   const auto purged = repo.purge_older_than("2025-06-01T00:00:00.000Z");
   ASSERT_TRUE(purged.ok()) << purged.error().describe();
-  EXPECT_EQ(purged.value(), 1);
-  EXPECT_EQ(repo.list_recent(100).value().size(), 5U);
+  EXPECT_EQ(purged.value(), 1);  // terminal old row only; pending row retained
+  const auto retained = repo.get(old_pending_id.value().id);
+  ASSERT_TRUE(retained.ok() && retained.value().has_value());
+  EXPECT_EQ(retained.value()->status, "pending");
+  EXPECT_EQ(repo.list_recent(100).value().size(), 6U);
 
   Database closed;
   AlertRepo closed_repo(closed);
@@ -275,10 +284,101 @@ TEST(AlertRepoTest, FiltersRecentRowsAndRequeuesForManualRetry) {
   ASSERT_TRUE(requeued.ok() && requeued.value().has_value());
   EXPECT_EQ(requeued.value()->status, "pending");
   EXPECT_EQ(requeued.value()->next_attempt_at_utc, "2026-01-01T01:00:00.000Z");
-  EXPECT_EQ(requeued.value()->attempts, 3);
+  EXPECT_EQ(requeued.value()->attempts, 0);
+  EXPECT_FALSE(requeued.value()->claimed_by.has_value());
   const auto due = repo.list_due("2026-01-01T01:00:00.000Z");
   ASSERT_TRUE(due.ok());
   ASSERT_EQ(due.value().size(), 1U);
   EXPECT_EQ(due.value()[0].id, first_id);
   EXPECT_EQ(repo.requeue(9999, "t").error().code, ErrorCode::not_found);
+}
+
+TEST(AlertRepoTest, ClaimsDueRowsAtomicallyWithLeaseAndClearsClaim) {
+  TempDbPath db_path("alert_claim");
+  Database db = open_migrated(db_path);
+  EventRepo events(db);
+  AlertRepo repo(db);
+  insert_event(events, "evt_1", "cam1", "r1");
+  insert_event(events, "evt_2", "cam1", "r1");
+  insert_event(events, "evt_3", "cam1", "r1");
+  const auto a = repo.enqueue(make_alert("evt_1", "telegram_a"));
+  const auto b = repo.enqueue(make_alert("evt_2", "telegram_a"));
+  const auto c = repo.enqueue(make_alert("evt_2", "webhook_b"));
+  ASSERT_TRUE(a.ok() && b.ok() && c.ok());
+
+  const std::string now = "2026-01-01T00:00:00.000Z";
+  const std::string lease = "2026-01-01T00:02:00.000Z";
+  const auto first = repo.claim_due("sender_a", now, lease, 2);
+  ASSERT_TRUE(first.ok()) << first.error().describe();
+  ASSERT_EQ(first.value().size(), 2U);
+  EXPECT_EQ(first.value()[0].id, a.value().id);
+  EXPECT_EQ(first.value()[1].id, b.value().id);
+  for (const auto& row : first.value()) {
+    EXPECT_EQ(row.claimed_by, "sender_a");
+    EXPECT_EQ(row.claimed_until_utc, lease);
+  }
+  // A second concurrent sender only sees the remaining row.
+  const auto second = repo.claim_due("sender_b", now, lease, 2);
+  ASSERT_TRUE(second.ok()) << second.error().describe();
+  ASSERT_EQ(second.value().size(), 1U);
+  EXPECT_EQ(second.value()[0].id, c.value().id);
+  EXPECT_EQ(second.value()[0].claimed_by, "sender_b");
+  const auto third = repo.claim_due("sender_c", now, lease, 2);
+  ASSERT_TRUE(third.ok());
+  EXPECT_TRUE(third.value().empty());
+  // Active leases are not listed as due.
+  EXPECT_TRUE(repo.list_due(now).value().empty());
+  // Before lease expiry the rows stay claimed.
+  EXPECT_TRUE(repo
+                  .claim_due("sender_c", "2026-01-01T00:01:59.000Z",
+                             "2026-01-01T00:03:59.000Z", 2)
+                  .value()
+                  .empty());
+
+  // After lease expiry another sender reclaims both rows.
+  const std::string reclaim_at = "2026-01-01T00:02:00.000Z";
+  const auto reclaimed = repo.claim_due("sender_c", reclaim_at,
+                                        "2026-01-01T00:04:00.000Z", 2);
+  ASSERT_TRUE(reclaimed.ok()) << reclaimed.error().describe();
+  ASSERT_EQ(reclaimed.value().size(), 2U);
+  for (const auto& row : reclaimed.value()) {
+    EXPECT_EQ(row.claimed_by, "sender_c");
+  }
+
+  // Recording an outcome clears the claim.
+  ASSERT_TRUE(repo
+                  .record_attempt(a.value().id, "sent", 1, std::nullopt, std::nullopt, 200,
+                                  reclaim_at, reclaim_at)
+                  .ok());
+  auto sent = repo.get(a.value().id);
+  ASSERT_TRUE(sent.ok() && sent.value().has_value());
+  EXPECT_EQ(sent.value()->status, "sent");
+  EXPECT_FALSE(sent.value()->claimed_by.has_value());
+  EXPECT_FALSE(sent.value()->claimed_until_utc.has_value());
+
+  // Releasing a claim leaves the row pending and immediately claimable.
+  const std::string before_c_expiry = "2026-01-01T00:01:30.000Z";
+  ASSERT_TRUE(repo.release_claim(b.value().id, before_c_expiry).ok());
+  auto released = repo.get(b.value().id);
+  ASSERT_TRUE(released.ok() && released.value().has_value());
+  EXPECT_EQ(released.value()->status, "pending");
+  EXPECT_FALSE(released.value()->claimed_by.has_value());
+  const auto released_due = repo.list_due(before_c_expiry);
+  ASSERT_TRUE(released_due.ok());
+  ASSERT_EQ(released_due.value().size(), 1U);
+  EXPECT_EQ(released_due.value()[0].id, b.value().id);
+  EXPECT_EQ(repo.release_claim(9999, reclaim_at).error().code, ErrorCode::not_found);
+
+  // Requeue clears a stale claim and resets the attempt budget.
+  ASSERT_TRUE(repo
+                  .record_attempt(c.value().id, "failed_permanent", 8, std::nullopt, "bad", 400,
+                                  reclaim_at, std::nullopt)
+                  .ok());
+  ASSERT_TRUE(repo.claim_due("sender_d", reclaim_at, "2026-01-01T00:04:00.000Z", 1).ok());
+  ASSERT_TRUE(repo.requeue(c.value().id, "2026-01-01T05:00:00.000Z").ok());
+  auto requeued = repo.get(c.value().id);
+  ASSERT_TRUE(requeued.ok() && requeued.value().has_value());
+  EXPECT_EQ(requeued.value()->status, "pending");
+  EXPECT_EQ(requeued.value()->attempts, 0);
+  EXPECT_FALSE(requeued.value()->claimed_by.has_value());
 }
