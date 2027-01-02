@@ -95,6 +95,7 @@ class BoundedQueue {
 
   void clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    dropped_total_ += static_cast<std::uint64_t>(items_.size());
     items_.clear();
     not_full_.notify_all();
   }

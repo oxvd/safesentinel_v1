@@ -634,6 +634,18 @@ TEST_F(EvidenceServiceTest, TickFinalizesSessionWithoutMoreFrames) {
   EXPECT_EQ(info.frames, 3);  // 2 pre-roll + 1 post-roll
 }
 
+TEST_F(EvidenceServiceTest, DuplicateStartIsIdempotent) {
+  auto options = base_options();
+  service_ = std::make_unique<EvidenceService>(std::move(options));
+  service_->configure_camera(camera_context());
+  ASSERT_TRUE(service_->start().ok());
+  EXPECT_TRUE(service_->start().ok());
+  offer(0, kBase, 1, true);
+  service_->flush();
+  service_->stop();
+  EXPECT_EQ(metrics_.counter("evidence_frames_encoded", {{"camera_id", "cam_1"}}), 1);
+}
+
 TEST_F(EvidenceServiceTest, StopCancelsSlowClipEncodeAfterGracePeriod) {
   auto slow = std::make_unique<SlowCancelableEncoder>();
   SlowCancelableEncoder* slow_ptr = slow.get();

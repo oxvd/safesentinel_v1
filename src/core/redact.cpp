@@ -297,18 +297,29 @@ std::string text(std::string_view input) {
   return out;
 }
 
-void json_in_place(nlohmann::json& value) {
+namespace {
+
+void json_in_place_impl(nlohmann::json& value, std::size_t depth) {
+  if (depth >= kMaxJsonDepth) {
+    if (!value.is_string()) {
+      value = std::string(kMarker);
+    } else {
+      const std::string& original = value.get_ref<const std::string&>();
+      value = text(original);
+    }
+    return;
+  }
   if (value.is_object()) {
     for (auto it = value.begin(); it != value.end(); ++it) {
       if (is_sensitive_key(it.key())) {
         it.value() = std::string(kMarker);
       } else {
-        json_in_place(it.value());
+        json_in_place_impl(it.value(), depth + 1);
       }
     }
   } else if (value.is_array()) {
     for (auto& item : value) {
-      json_in_place(item);
+      json_in_place_impl(item, depth + 1);
     }
   } else if (value.is_string()) {
     const std::string& original = value.get_ref<const std::string&>();
@@ -318,6 +329,10 @@ void json_in_place(nlohmann::json& value) {
     }
   }
 }
+
+}  // namespace
+
+void json_in_place(nlohmann::json& value) { json_in_place_impl(value, 0); }
 
 nlohmann::json json_copy(const nlohmann::json& value) {
   nlohmann::json copy = value;

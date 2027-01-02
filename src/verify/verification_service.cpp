@@ -135,9 +135,8 @@ void VerificationService::reconfigure(VerificationConfig config, std::string sit
   std::lock_guard<std::mutex> lock(mutex_);
   options_.config = std::move(config);
   options_.site_timezone = std::move(site_timezone);
-  camera_requests_.clear();
-  day_key_.clear();
-  day_count_ = 0;
+  // Preserve per-camera and daily rate-limit counters across config reloads
+  // so a reload cannot reset abuse/rate-limit accounting.
   recreate_verifier_locked();
   if (options_.config.enabled() && !available_) {
     log_warn(options_.logger,

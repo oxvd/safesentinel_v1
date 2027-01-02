@@ -52,4 +52,14 @@ TEST(ZipArchiveTest, RejectsMalformedArchives) {
   ASSERT_NE(eocd, std::string::npos);
   archive[eocd + 3] = 'X';
   EXPECT_EQ(read_zip(archive).error().code, ErrorCode::parse_error);
+
+  // Corrupt entry payload: CRC from the central directory must reject it.
+  std::string tampered = build_zip({{"a.txt", "hello"}});
+  const std::size_t payload = tampered.find("hello");
+  ASSERT_NE(payload, std::string::npos);
+  tampered[payload] = 'j';
+  const auto crc_result = read_zip(tampered);
+  ASSERT_FALSE(crc_result.ok());
+  EXPECT_EQ(crc_result.error().code, ErrorCode::parse_error);
+  EXPECT_NE(crc_result.error().message.find("CRC"), std::string::npos);
 }

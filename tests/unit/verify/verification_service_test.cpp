@@ -354,6 +354,7 @@ TEST(VerificationServiceTest, EnforcesPerCameraMinuteAndGlobalDailyRateLimits) {
   insert_event(repo, "evt_2", "cam_1", "high");
   insert_event(repo, "evt_3", "cam_1", "high");
   insert_event(repo, "evt_4", "cam_2", "high");
+  insert_event(repo, "evt_5", "cam_2", "high");
 
   auto fake = std::make_unique<FakeVerifier>();
   FakeVerifier* raw = fake.get();
@@ -377,15 +378,25 @@ TEST(VerificationServiceTest, EnforcesPerCameraMinuteAndGlobalDailyRateLimits) {
   EXPECT_EQ(limited_json.at("reason"), "rate_limited_camera");
   EXPECT_EQ(raw->calls.load(), 1);
 
-  // Reset counters via reconfigure; only the global daily cap remains.
+  // Reconfigure must not reset the per-camera or daily counters.
   VerificationConfig config = service.config();
   config.max_per_camera_per_minute = 0;
   config.max_per_day = 1;
   service.reconfigure(config, "UTC");
   EXPECT_FALSE(service.submit("evt_3", "cam_1", "Rule", "high", ""));
-  ASSERT_TRUE(wait_for_verification(repo, "evt_3").has_value());
+  auto day_limited = repo.get("evt_3");
+  ASSERT_TRUE(day_limited.ok() && day_limited.value().has_value());
+  ASSERT_TRUE(day_limited.value()->verification_json.has_value());
+  EXPECT_EQ(verification_json(*day_limited.value()).at("reason"), "rate_limited_day");
+  EXPECT_EQ(raw->calls.load(), 1);
+
+  // Raising the daily cap keeps the existing count (1 already used).
+  config.max_per_day = 2;
+  service.reconfigure(config, "UTC");
   EXPECT_FALSE(service.submit("evt_4", "cam_2", "Rule", "high", ""));
-  const auto day_limited = repo.get("evt_4");
+  ASSERT_TRUE(wait_for_verification(repo, "evt_4").has_value());
+  EXPECT_FALSE(service.submit("evt_5", "cam_2", "Rule", "high", ""));
+  day_limited = repo.get("evt_5");
   ASSERT_TRUE(day_limited.ok() && day_limited.value().has_value());
   ASSERT_TRUE(day_limited.value()->verification_json.has_value());
   EXPECT_EQ(verification_json(*day_limited.value()).at("reason"), "rate_limited_day");

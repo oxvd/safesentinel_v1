@@ -158,6 +158,21 @@ TEST(CryptoTest, Argon2idRejectsMalformedAndHostileHashes) {
   }
 }
 
+TEST(CryptoTest, Argon2idRejectsOverlyExpensiveImportedParameters) {
+  const Argon2idParams fast{64ULL * 1024ULL, 1, 1};
+  auto hashed = hash_password("secret", fast);
+  ASSERT_TRUE(hashed.ok());
+  std::string expensive_memory = hashed.value();
+  expensive_memory.replace(expensive_memory.find("m=64"), 4, "m=524288");
+  EXPECT_FALSE(is_valid_password_hash(expensive_memory));
+  const auto memory_verify = verify_password("secret", expensive_memory);
+  EXPECT_FALSE(memory_verify.ok());
+  std::string expensive_time = hashed.value();
+  expensive_time.replace(expensive_time.find("t=1"), 3, "t=11");
+  EXPECT_FALSE(is_valid_password_hash(expensive_time));
+  EXPECT_FALSE(verify_password("secret", expensive_time).ok());
+}
+
 TEST(CryptoTest, Argon2idDefaultParamsMatchLockedPolicy) {
   auto hashed = hash_password("pilot-password-123");
   ASSERT_TRUE(hashed.ok()) << hashed.error().describe();

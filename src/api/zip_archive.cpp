@@ -198,6 +198,7 @@ core::Result<std::vector<ZipEntry>> read_zip(std::string_view bytes) {
       return core::Error{core::ErrorCode::parse_error, "invalid central directory header", "zip"};
     }
     std::uint16_t method = 0;
+    std::uint32_t expected_crc = 0;
     std::uint32_t compressed_size = 0;
     std::uint32_t uncompressed_size = 0;
     std::uint16_t name_length = 0;
@@ -205,6 +206,7 @@ core::Result<std::vector<ZipEntry>> read_zip(std::string_view bytes) {
     std::uint16_t comment_length = 0;
     std::uint32_t local_offset = 0;
     if (!read_u16(bytes, cursor + 10, method) ||
+        !read_u32(bytes, cursor + 16, expected_crc) ||
         !read_u32(bytes, cursor + 20, compressed_size) ||
         !read_u32(bytes, cursor + 24, uncompressed_size) ||
         !read_u16(bytes, cursor + 28, name_length) ||
@@ -244,6 +246,10 @@ core::Result<std::vector<ZipEntry>> read_zip(std::string_view bytes) {
     ZipEntry entry;
     entry.name = name;
     entry.data = std::string(bytes.substr(data_offset, uncompressed_size));
+    if (crc32(entry.data) != expected_crc) {
+      return core::Error{core::ErrorCode::parse_error,
+                         "archive entry CRC mismatch for '" + name + "'", "zip"};
+    }
     entries.push_back(std::move(entry));
   }
   return entries;

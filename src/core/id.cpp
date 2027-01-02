@@ -1,6 +1,7 @@
 #include "core/id.hpp"
 
 #include <mutex>
+#include <random>
 
 #include "core/crypto.hpp"
 
@@ -68,7 +69,11 @@ bool increment_random(std::array<std::uint8_t, Ulid::kRandomBytes>& random) {
 
 Ulid Ulid::from_parts(UtcMs timestamp_ms, std::span<const std::uint8_t, kRandomBytes> randomness) {
   std::array<std::uint8_t, 16> bytes{};
-  const std::uint64_t ts = static_cast<std::uint64_t>(timestamp_ms);
+  // Out-of-range timestamps are clamped rather than truncated/wrapped.
+  const UtcMs clamped = timestamp_ms < 0
+                            ? 0
+                            : (timestamp_ms > kMaxTimestampMs ? kMaxTimestampMs : timestamp_ms);
+  const std::uint64_t ts = static_cast<std::uint64_t>(clamped);
   for (std::size_t i = 0; i < 6; ++i) {
     bytes[i] = static_cast<std::uint8_t>((ts >> ((5 - i) * 8)) & 0xFFU);
   }
@@ -83,21 +88,30 @@ Ulid Ulid::generate() {
   static UtcMs last_ms = -1;
   static std::array<std::uint8_t, kRandomBytes> last_random{};
 
-  const Status init = crypto::ensure_initialized();
-  (void)init;
+  const auto fill_random = [](std::array<std::uint8_t, kRandomBytes>& out) {
+    if (crypto::ensure_initialized().ok() &&
+        crypto::fill_random(std::span<std::uint8_t>(out.data(), out.size())).ok()) {
+      return;
+    }
+    // CSPRNG unavailable: never fall back to all-zero randomness.
+    std::random_device device;
+    for (std::uint8_t& byte : out) {
+      byte = static_cast<std::uint8_t>(device());
+    }
+  };
 
   std::lock_guard<std::mutex> lock(mutex);
   const UtcMs now = utc_now_ms();
   if (now > last_ms && now <= kMaxTimestampMs) {
     last_ms = now;
-    (void)crypto::fill_random(last_random);
+    fill_random(last_random);
   } else {
     if (!increment_random(last_random)) {
       // 2^80 IDs within one millisecond: advance to the next millisecond.
       if (last_ms < kMaxTimestampMs) {
         ++last_ms;
       }
-      (void)crypto::fill_random(last_random);
+      fill_random(last_random);
     }
   }
   return from_parts(last_ms, last_random);

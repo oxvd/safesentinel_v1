@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -8,6 +9,7 @@
 namespace sentinel::core::redact {
 
 inline constexpr std::string_view kMarker = "***REDACTED***";
+inline constexpr std::size_t kMaxJsonDepth = 64U;
 
 // True for JSON keys whose values must never be logged or exported
 // (password, secret, token, api_key, ...). Environment-variable reference keys
@@ -22,6 +24,8 @@ bool is_sensitive_key(std::string_view key);
 std::string text(std::string_view input);
 
 // Recursively redacts sensitive object keys and sensitive string values.
+// Nesting deeper than kMaxJsonDepth is replaced wholesale with the marker to
+// bound recursion and avoid leaking deeply nested secrets.
 void json_in_place(nlohmann::json& value);
 
 nlohmann::json json_copy(const nlohmann::json& value);

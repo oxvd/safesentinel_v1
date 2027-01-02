@@ -83,6 +83,7 @@ TEST(BoundedQueueTest, ClearRemovesItemsAndKeepsUsable) {
   EXPECT_TRUE(queue.push(2));
   queue.clear();
   EXPECT_TRUE(queue.empty());
+  EXPECT_EQ(queue.dropped_total(), 2U);
   EXPECT_TRUE(queue.push(3));
   EXPECT_EQ(queue.try_pop().value(), 3);
 }

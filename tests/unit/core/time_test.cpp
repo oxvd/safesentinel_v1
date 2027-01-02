@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
+#include <limits>
 
 namespace sentinel::core {
 namespace {
@@ -25,6 +27,19 @@ TEST(TimeTest, FormatsWithOffsets) {
   ASSERT_TRUE(utc.ok());
   EXPECT_EQ(format_with_offset_ms(utc.value(), 330), "2026-12-21T02:44:03.212+05:30");
   EXPECT_EQ(format_with_offset_ms(utc.value(), -300), "2026-12-20T16:14:03.212-05:00");
+}
+
+TEST(TimeTest, ExtremeTimestampsAndOffsetsDoNotOverflow) {
+  const std::string max_text = format_with_offset_ms(std::numeric_limits<std::int64_t>::max(),
+                                                     100000);
+  EXPECT_FALSE(max_text.empty());
+  const std::string min_text = format_with_offset_ms(std::numeric_limits<std::int64_t>::min(),
+                                                     -100000);
+  EXPECT_FALSE(min_text.empty());
+  const auto max_local = format_local_ms(std::numeric_limits<std::int64_t>::max(), "UTC");
+  ASSERT_TRUE(max_local.ok()) << max_local.error().describe();
+  const auto date_path = local_date_path(std::numeric_limits<std::int64_t>::max(), "UTC");
+  ASSERT_TRUE(date_path.ok()) << date_path.error().describe();
 }
 
 TEST(TimeTest, ParseRoundTripsFormatting) {

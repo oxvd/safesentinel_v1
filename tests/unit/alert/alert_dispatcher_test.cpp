@@ -435,7 +435,7 @@ TEST_F(AlertDispatcherTest, DispatchDeliversWebhooksAndTelegramWithRateLimit) {
       saw_signature = !value.empty();
     }
     if (name == "X-SafeSentinel-Timestamp") {
-      saw_timestamp = !value.empty();
+      saw_timestamp = value == std::to_string(now_ms_ / 1000);
     }
   }
   EXPECT_TRUE(saw_signature);

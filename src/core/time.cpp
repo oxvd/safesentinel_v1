@@ -1,7 +1,9 @@
 #include "core/time.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 
 namespace sentinel::core {
 namespace {
@@ -161,8 +163,16 @@ Result<std::string> local_date_path(UtcMs utc_ms, std::string_view timezone) {
     return offset.error();
   }
   int millis = 0;
-  const CivilDateTime civil =
-      split_ms(utc_ms + static_cast<std::int64_t>(offset.value()) * kMsPerMinute, millis);
+  const std::int64_t offset_minutes = std::clamp(offset.value(), -24 * 60, 24 * 60);
+  const std::int64_t shift_ms = offset_minutes * kMsPerMinute;
+  const std::int64_t shifted =
+      (shift_ms > 0 && utc_ms > std::numeric_limits<std::int64_t>::max() - shift_ms)
+          ? std::numeric_limits<std::int64_t>::max()
+          : ((shift_ms < 0 &&
+              utc_ms < std::numeric_limits<std::int64_t>::min() - shift_ms)
+                 ? std::numeric_limits<std::int64_t>::min()
+                 : utc_ms + shift_ms);
+  const CivilDateTime civil = split_ms(shifted, millis);
   char buffer[32];
   const int written =
       std::snprintf(buffer, sizeof(buffer), "%04d/%02d/%02d", civil.year, civil.month, civil.day);
@@ -180,11 +190,19 @@ std::string format_utc_ms(UtcMs utc_ms) {
 }
 
 std::string format_with_offset_ms(UtcMs utc_ms, int offset_minutes) {
-  const std::int64_t shifted = utc_ms + static_cast<std::int64_t>(offset_minutes) * kMsPerMinute;
+  const int bounded_offset = std::clamp(offset_minutes, -24 * 60, 24 * 60);
+  const std::int64_t shift_ms = static_cast<std::int64_t>(bounded_offset) * kMsPerMinute;
+  const std::int64_t shifted =
+      (shift_ms > 0 && utc_ms > std::numeric_limits<std::int64_t>::max() - shift_ms)
+          ? std::numeric_limits<std::int64_t>::max()
+          : ((shift_ms < 0 &&
+              utc_ms < std::numeric_limits<std::int64_t>::min() - shift_ms)
+                 ? std::numeric_limits<std::int64_t>::min()
+                 : utc_ms + shift_ms);
   int millis = 0;
   const CivilDateTime civil = split_ms(shifted, millis);
-  const char sign = offset_minutes < 0 ? '-' : '+';
-  const int abs_minutes = offset_minutes < 0 ? -offset_minutes : offset_minutes;
+  const char sign = bounded_offset < 0 ? '-' : '+';
+  const int abs_minutes = bounded_offset < 0 ? -bounded_offset : bounded_offset;
 
   char buffer[16];
   std::snprintf(buffer, sizeof(buffer), "%c%02d:%02d", sign, abs_minutes / 60, abs_minutes % 60);

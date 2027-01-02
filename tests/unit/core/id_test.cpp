@@ -91,6 +91,16 @@ TEST(UlidTest, RejectsInvalidText) {
   EXPECT_FALSE(Ulid::parse("ZZZZZZZZZZ0000000000000000").ok());  // timestamp overflow
 }
 
+TEST(UlidTest, FromPartsClampsOutOfRangeTimestamps) {
+  const auto zeros = random_with_last(0);
+  EXPECT_EQ(Ulid::from_parts(-1, zeros).timestamp_ms(), 0);
+  EXPECT_EQ(Ulid::from_parts(-1, zeros).to_string(), "00000000000000000000000000");
+  EXPECT_EQ(Ulid::from_parts(Ulid::kMaxTimestampMs + 1, zeros).timestamp_ms(),
+            Ulid::kMaxTimestampMs);
+  EXPECT_EQ(Ulid::from_parts(Ulid::kMaxTimestampMs + 12345, zeros).to_string(),
+            "7ZZZZZZZZZ0000000000000000");
+}
+
 TEST(UlidTest, OrderingFollowsTimestampThenRandomness) {
   const auto zeros = random_with_last(0);
   auto low = random_with_last(5);

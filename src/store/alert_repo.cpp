@@ -352,7 +352,8 @@ Result<std::vector<AlertRecord>> AlertRepo::list_recent(std::size_t limit) const
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "alert_repo"};
   }
-  const std::int64_t bound_limit = static_cast<std::int64_t>(limit == 0 ? 1 : limit);
+  const std::size_t bounded = std::clamp<std::size_t>(limit == 0 ? 1 : limit, 1, 1000);
+  const std::int64_t bound_limit = static_cast<std::int64_t>(bounded);
   Result<Statement> statement = db_->prepare(std::string("SELECT ") + kSelectColumns +
                                              " FROM alerts ORDER BY id DESC LIMIT ?1");
   if (!statement) {

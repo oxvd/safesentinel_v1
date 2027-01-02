@@ -164,6 +164,7 @@ struct AlertDispatcher::Impl {
     context.site_timezone = site.second;
     context.telegram_api_base = options.telegram_api_base;
     context.http = options.http_client.get();
+    context.now_utc_ms = now_utc();
     return context;
   }
 

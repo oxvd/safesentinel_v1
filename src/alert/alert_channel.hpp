@@ -28,6 +28,8 @@ struct ChannelSendContext {
   std::string site_timezone = "UTC";
   std::string telegram_api_base = "https://api.telegram.org";
   IHttpClient* http = nullptr;
+  // Injectable UTC clock for webhook signatures (0 = system clock).
+  std::int64_t now_utc_ms = 0;
 };
 
 // Classifies a transport/HTTP response per Section 6.12: 2xx -> sent;

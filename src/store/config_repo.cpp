@@ -79,7 +79,7 @@ Result<std::vector<ConfigVersionRecord>> ConfigRepo::list_history(std::size_t li
   }
   const std::int64_t bound_limit = static_cast<std::int64_t>(limit == 0 ? 1 : limit);
   Result<Statement> statement = db_->prepare(
-      "SELECT version, applied_at_utc, actor, source, config_json, note FROM config_history "
+      "SELECT version, applied_at_utc, actor, source, NULL, note FROM config_history "
       "ORDER BY version DESC LIMIT ?1");
   if (!statement) {
     return statement.error();

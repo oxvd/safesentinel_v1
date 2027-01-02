@@ -203,7 +203,9 @@ AlertSendOutcome send_alert(const ChannelSendContext& context, const store::Aler
   const json payload = build_event_payload(event, context.site_name, purpose,
                                            channel.public_base_url, snapshot_base64);
   const std::string body = payload.dump();
-  const std::string timestamp = std::to_string(core::utc_now_ms() / 1000);
+  const std::int64_t now_ms =
+      context.now_utc_ms > 0 ? context.now_utc_ms : core::utc_now_ms();
+  const std::string timestamp = std::to_string(now_ms / 1000);
   HttpRequest request;
   request.url = channel.url;
   request.timeout_ms = channel.timeout_seconds * 1000;

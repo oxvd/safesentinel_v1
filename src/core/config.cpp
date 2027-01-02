@@ -3,6 +3,7 @@
 #include "core/time.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <exception>
 #include <fstream>
@@ -137,11 +138,18 @@ double polygon_area(const std::vector<Point>& points) {
 }
 
 int parse_hhmm(std::string_view text) {
-  if (text.size() != 5) {
+  if (text.size() != 5 || text[2] != ':' ||
+      std::isdigit(static_cast<unsigned char>(text[0])) == 0 ||
+      std::isdigit(static_cast<unsigned char>(text[1])) == 0 ||
+      std::isdigit(static_cast<unsigned char>(text[3])) == 0 ||
+      std::isdigit(static_cast<unsigned char>(text[4])) == 0) {
     return -1;
   }
   const int hours = (text[0] - '0') * 10 + (text[1] - '0');
   const int minutes = (text[3] - '0') * 10 + (text[4] - '0');
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+    return -1;
+  }
   return hours * 60 + minutes;
 }
 
@@ -280,6 +288,11 @@ class SemanticValidator {
       record_unique_id(seen_ids, id, append_path(path, "id"), "shift");
       const int start = parse_hhmm(shift.at("start").get<std::string>());
       const int end = parse_hhmm(shift.at("end").get<std::string>());
+      if (start < 0 || end < 0) {
+        report_.add_error(path, "invalid_shift",
+                          "shift '" + id + "' start/end must be HH:MM (00:00-23:59)");
+        continue;
+      }
       parsed.push_back(ParsedShift{id, path, shift_intervals(start, end)});
     }
     for (std::size_t i = 0; i < parsed.size(); ++i) {
@@ -830,8 +843,9 @@ ValidationReport validate_schema(const nlohmann::json& document) {
   try {
     static const nlohmann::json schema =
         nlohmann::json::parse(builtin_schema_text().begin(), builtin_schema_text().end());
-    nlohmann::json_schema::json_validator validator(schema, nlohmann::json_schema::schema_loader{},
-                                                    nlohmann::json_schema::default_string_format_check);
+    static const nlohmann::json_schema::json_validator validator(
+        schema, nlohmann::json_schema::schema_loader{},
+        nlohmann::json_schema::default_string_format_check);
     CollectingErrorHandler handler(report);
     validator.validate(document, handler);
   } catch (const std::exception& error) {
@@ -843,14 +857,22 @@ ValidationReport validate_schema(const nlohmann::json& document) {
 
 ValidationReport validate_semantics(const nlohmann::json& document) {
   ValidationReport report;
-  SemanticValidator(report).run(document);
+  try {
+    SemanticValidator(report).run(document);
+  } catch (const std::exception& error) {
+    report.add_error("", "semantic_error",
+                     std::string("semantic validation could not complete: ") + error.what());
+  }
   return report;
 }
 
 ValidationReport validate(const nlohmann::json& document) {
   ValidationReport report = validate_schema(document);
   if (report.ok()) {
-    SemanticValidator(report).run(document);
+    ValidationReport semantic = validate_semantics(document);
+    report.errors.insert(report.errors.end(), semantic.errors.begin(), semantic.errors.end());
+    report.warnings.insert(report.warnings.end(), semantic.warnings.begin(),
+                           semantic.warnings.end());
   }
   return report;
 }

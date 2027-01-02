@@ -129,6 +129,18 @@ TEST(RedactTest, JsonRedactionIsRecursive) {
   EXPECT_EQ(config.at("alert_channels").at("telegram_security").at("bot_token"), "123:abc");
 }
 
+TEST(RedactTest, JsonRedactionBoundsNestingDepth) {
+  nlohmann::json nested = nlohmann::json::object();
+  nested["password"] = "deep-secret";
+  for (std::size_t i = 0; i < kMaxJsonDepth + 8U; ++i) {
+    nested = nlohmann::json{{"child", std::move(nested)}};
+  }
+  const nlohmann::json redacted = json_copy(nested);
+  const std::string dumped = redacted.dump();
+  EXPECT_EQ(dumped.find("deep-secret"), std::string::npos);
+  EXPECT_NE(dumped.find(kMarker), std::string::npos);
+}
+
 TEST(RedactTest, JsonRedactionIsIdempotent) {
   nlohmann::json value = {{"secret", "abc"}, {"msg", "token=xyz&a=1"}};
   json_in_place(value);

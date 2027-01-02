@@ -182,6 +182,10 @@ Status AuthRepo::update_user_password(std::int64_t id, std::string_view password
   if (!db_->is_open()) {
     return Status::error(ErrorCode::db_error, "database connection is not open", "auth_repo");
   }
+  if (password_hash.empty()) {
+    return Status::error(ErrorCode::invalid_argument, "password hash must not be empty",
+                         "auth_repo");
+  }
   Result<Statement> statement =
       db_->prepare("UPDATE users SET password_hash = ?2 WHERE id = ?1 RETURNING id");
   if (!statement) {
@@ -252,6 +256,22 @@ Status AuthRepo::create_session(std::string_view token_hash, std::int64_t user_i
   if (!db_->is_open()) {
     return Status::error(ErrorCode::db_error, "database connection is not open", "auth_repo");
   }
+  {
+    Result<Statement> exists = db_->prepare("SELECT 1 FROM users WHERE id = ?1");
+    if (!exists) {
+      return Status::error(exists.error().code, exists.error().message, exists.error().context);
+    }
+    exists.value().bind(1, user_id);
+    bool has_row = false;
+    const Status stepped = exists.value().step(has_row);
+    if (!stepped) {
+      return stepped;
+    }
+    if (!has_row) {
+      return Status::error(ErrorCode::not_found,
+                           "user " + std::to_string(user_id) + " not found", "auth_repo");
+    }
+  }
   Result<Statement> statement = db_->prepare(
       "INSERT INTO sessions(token_hash, user_id, created_at_utc, expires_at_utc, last_seen_at_utc, "
       "revoked) VALUES (?1, ?2, ?3, ?4, ?5, 0)");
@@ -308,8 +328,8 @@ Status AuthRepo::touch_session(std::string_view token_hash, std::string_view las
     return Status::error(ErrorCode::db_error, "database connection is not open", "auth_repo");
   }
   Result<Statement> statement = db_->prepare(
-      "UPDATE sessions SET last_seen_at_utc = ?2, expires_at_utc = ?3 WHERE token_hash = ?1 "
-      "RETURNING token_hash");
+      "UPDATE sessions SET last_seen_at_utc = ?2, expires_at_utc = ?3 "
+      "WHERE token_hash = ?1 AND revoked = 0 RETURNING token_hash");
   if (!statement) {
     return Status::error(statement.error().code, statement.error().message,
                          statement.error().context);

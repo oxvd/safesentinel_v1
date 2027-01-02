@@ -816,6 +816,12 @@ struct EvidenceService::Impl {
   // --- Public operations ---------------------------------------------------
 
   Status start() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (started) {
+        return Status::success();
+      }
+    }
     std::error_code ec;
     for (const auto& directory : {clips_dir, snapshots_dir, tmp_dir}) {
       std::filesystem::create_directories(directory, ec);

@@ -25,7 +25,8 @@ class Ulid {
   // the 80-bit random component is incremented for strict monotonicity.
   static Ulid generate();
 
-  // Deterministic construction. timestamp_ms must be in [0, kMaxTimestampMs].
+  // Deterministic construction. Out-of-range timestamps are clamped to
+  // [0, kMaxTimestampMs] rather than truncated.
   static Ulid from_parts(UtcMs timestamp_ms, std::span<const std::uint8_t, kRandomBytes> randomness);
 
   // Accepts canonical uppercase or lowercase Crockford Base32 (no I, L, O, U).

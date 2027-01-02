@@ -140,6 +140,12 @@ TEST(AuthRepoTest, ManagesSessionsAndDeletesUsersWithTheirSessions) {
                   .create_session("hash3", other.value().id, "2026-01-01T00:20:00.000Z",
                                   "2026-01-02T00:20:00.000Z", "2026-01-01T00:20:00.000Z")
                   .ok());
+  EXPECT_EQ(repo
+                .create_session("orphan", 99999, "2026-01-01T00:20:00.000Z",
+                                "2026-01-02T00:20:00.000Z", "2026-01-01T00:20:00.000Z")
+                .error()
+                .code,
+            ErrorCode::not_found);
 
   const auto session = repo.get_session("hash1");
   ASSERT_TRUE(session.ok() && session.value().has_value());
@@ -174,7 +180,14 @@ TEST(AuthRepoTest, ManagesSessionsAndDeletesUsersWithTheirSessions) {
 
   ASSERT_TRUE(repo.revoke_session("hash1").ok());
   EXPECT_TRUE(repo.get_session("hash1").value()->revoked);
+  EXPECT_EQ(repo.touch_session("hash1", "2026-01-01T02:00:00.000Z",
+                               "2026-01-02T02:00:00.000Z")
+                .error()
+                .code,
+            ErrorCode::not_found);
   EXPECT_EQ(repo.revoke_session("missing").error().code, ErrorCode::not_found);
+  EXPECT_EQ(repo.update_user_password(user.value().id, "").error().code,
+            ErrorCode::invalid_argument);
 
   // Purge removes revoked and expired sessions.
   const auto purged = repo.purge_expired_sessions("2026-01-01T12:00:00.000Z");

@@ -18,8 +18,8 @@ constexpr std::size_t kSha256Bytes = 32;
 constexpr std::size_t kArgonSaltBytes = 16;
 constexpr std::size_t kArgonDigestBytes = 32;
 constexpr std::uint64_t kArgonMinMemoryBytes = 8ULL * 1024ULL;
-constexpr std::uint64_t kArgonMaxMemoryBytes = 1024ULL * 1024ULL * 1024ULL;  // 1 GiB safety cap
-constexpr std::uint32_t kArgonMaxIterations = 100;
+constexpr std::uint64_t kArgonMaxMemoryBytes = 256ULL * 1024ULL * 1024ULL;  // 256 MiB hot-path cap
+constexpr std::uint32_t kArgonMaxIterations = 10;
 
 constexpr std::uint8_t kDummyByte = 0;
 
@@ -357,12 +357,12 @@ Result<std::string> hash_password(std::string_view password, const Argon2idParam
   if (params.memory_bytes < kArgonMinMemoryBytes || params.memory_bytes > kArgonMaxMemoryBytes ||
       params.memory_bytes % 1024ULL != 0ULL) {
     return Result<std::string>::failure(ErrorCode::invalid_argument,
-                                        "argon2id memory must be 8 KiB..1 GiB, multiple of 1 KiB",
+                                        "argon2id memory must be 8 KiB..256 MiB, multiple of 1 KiB",
                                         "argon2id");
   }
   if (params.iterations < 1 || params.iterations > kArgonMaxIterations) {
     return Result<std::string>::failure(ErrorCode::invalid_argument,
-                                        "argon2id iterations must be 1..100", "argon2id");
+                                        "argon2id iterations must be 1..10", "argon2id");
   }
   const Status init = ensure_initialized();
   if (!init.ok()) {
@@ -441,6 +441,7 @@ Result<AesGcmKey> AesGcmKey::from_hex(std::string_view hex) {
 }
 
 AesGcmKey AesGcmKey::generate() {
+  (void)ensure_initialized();
   AesGcmKey key;
   randombytes_buf(key.key_.data(), key.key_.size());
   return key;
@@ -451,7 +452,22 @@ bool AesGcmKey::is_available() noexcept {
     if (!ensure_initialized().ok()) {
       return false;
     }
-    return crypto_aead_aes256gcm_is_available() != 0 || cpu_supports_aesgcm();
+    if (crypto_aead_aes256gcm_is_available() != 0) {
+      return true;
+    }
+    if (!cpu_supports_aesgcm()) {
+      return false;
+    }
+    // Probe the implementation itself: some libsodium builds lack AES-GCM
+    // even on capable CPUs and report is_available()==0.
+    unsigned char key[crypto_aead_aes256gcm_KEYBYTES] = {};
+    unsigned char nonce[crypto_aead_aes256gcm_NPUBBYTES] = {};
+    unsigned char message[1] = {};
+    unsigned char ciphertext[crypto_aead_aes256gcm_ABYTES] = {};
+    unsigned long long ciphertext_len = 0;
+    return crypto_aead_aes256gcm_encrypt(ciphertext, &ciphertext_len, message, 0, nullptr, 0,
+                                         nullptr, nonce, key) == 0 &&
+           ciphertext_len == crypto_aead_aes256gcm_ABYTES;
   }();
   return available;
 }

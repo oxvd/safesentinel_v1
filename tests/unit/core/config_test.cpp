@@ -1111,6 +1111,27 @@ TEST(ConfigTest, SemanticReservedScheduleIdAndWindows) {
   }
 }
 
+TEST(ConfigTest, SemanticValidationHandlesMalformedDocumentsAndBadTimes) {
+  const ValidationReport malformed = sentinel::core::config::validate_semantics(json::array());
+  EXPECT_FALSE(malformed.ok());
+  ASSERT_FALSE(malformed.errors.empty());
+  EXPECT_EQ(malformed.errors.front().code, "semantic_error");
+  const ValidationReport missing = sentinel::core::config::validate_semantics(json::object());
+  EXPECT_FALSE(missing.ok());
+
+  json document = valid_config();
+  document["site"]["shifts"][1]["start"] = "9:99";
+  const ValidationReport bad_time = sentinel::core::config::validate_semantics(document);
+  EXPECT_FALSE(bad_time.ok());
+  bool saw_invalid_shift = false;
+  for (const ValidationIssue& issue : bad_time.errors) {
+    if (issue.code == "invalid_shift") {
+      saw_invalid_shift = true;
+    }
+  }
+  EXPECT_TRUE(saw_invalid_shift);
+}
+
 TEST(ConfigTest, SemanticShiftsOverlapGapAndFullDay) {
   {
     json document = valid_config();
