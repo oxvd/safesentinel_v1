@@ -285,6 +285,27 @@ sentinel_apply_strict_warnings(sentinel_baseline)
 sentinel_apply_sanitizers(sentinel_baseline)
 
 # ---------------------------------------------------------------------------
+# sentinel_onvif: WS-Discovery and ONVIF device profile/stream URI probe for
+# camera onboarding (P2). Uses the platform HTTP client for SOAP calls.
+# ---------------------------------------------------------------------------
+add_library(sentinel_onvif STATIC
+  onvif/onvif.cpp
+)
+add_library(sentinel::onvif ALIAS sentinel_onvif)
+target_include_directories(sentinel_onvif PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(sentinel_onvif
+  PUBLIC
+    sentinel::core
+  PRIVATE
+    sentinel::alert
+)
+if(WIN32)
+  target_link_libraries(sentinel_onvif PRIVATE ws2_32)
+endif()
+sentinel_apply_strict_warnings(sentinel_onvif)
+sentinel_apply_sanitizers(sentinel_onvif)
+
+# ---------------------------------------------------------------------------
 # sentinel_verify: optional VLM verification hook (Phase 6, Section 6.10)
 # ---------------------------------------------------------------------------
 add_library(sentinel_verify STATIC
@@ -331,6 +352,7 @@ target_link_libraries(sentinel_api
     sentinel::baseline
     sentinel::evidence
     sentinel::media
+    sentinel::onvif
     sentinel::verify
     opencv_imgproc
     opencv_imgcodecs

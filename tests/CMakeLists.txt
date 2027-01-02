@@ -119,6 +119,13 @@ sentinel_add_unit_test(api_preview_hub_test
   SOURCES unit/api/preview_hub_test.cpp
   LIBRARIES sentinel::api
 )
+sentinel_add_unit_test(onvif_onvif_test
+  SOURCES unit/onvif/onvif_test.cpp
+  LIBRARIES sentinel::onvif
+)
+if(WIN32)
+  target_link_libraries(onvif_onvif_test PRIVATE ws2_32)
+endif()
 sentinel_add_unit_test(app_cli_web_options_test
   SOURCES unit/app/cli_web_options_test.cpp
   LIBRARIES sentinel::app

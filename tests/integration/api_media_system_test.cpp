@@ -415,6 +415,63 @@ TEST_F(ApiMediaSystemTest, CamerasSnapshotTestPreviewAndBaselineEndpoints) {
   EXPECT_EQ(camera_reset.json_body().at("camera_id"), "cam_1");
 }
 
+TEST_F(ApiMediaSystemTest, OnvifDiscoveryAndProbeEndpoints) {
+  HttpSession admin = create_session();
+  create_guard(admin, "operator_onvif", "Guard-pass-123");
+  HttpSession operator_session("127.0.0.1", port_);
+  ASSERT_EQ(operator_session.login("operator_onvif", "Guard-pass-123").status, 200);
+  EXPECT_EQ(operator_session.post("/api/cameras/discover", json{{"timeout_seconds", 0.2}}).status,
+            403);
+  EXPECT_EQ(operator_session
+                .post("/api/cameras/onvif/probe",
+                      json{{"device_url", "http://127.0.0.1:9/onvif/device_service"}})
+                .status,
+            403);
+
+  const Reply no_csrf = admin.post("/api/cameras/discover", json{{"timeout_seconds", 0.2}},
+                                   true, false);
+  ASSERT_EQ(no_csrf.status, 403);
+  EXPECT_EQ(no_csrf.json_body().at("error").at("code"), "csrf_failed");
+
+  const Reply discovered = admin.post("/api/cameras/discover", json{{"timeout_seconds", 0.2}});
+  ASSERT_EQ(discovered.status, 200) << discovered.body;
+  const json discovery_body = discovered.json_body();
+  ASSERT_TRUE(discovery_body.contains("ok"));
+  if (discovery_body.at("ok").get<bool>()) {
+    EXPECT_TRUE(discovery_body.at("devices").is_array());
+  } else {
+    EXPECT_TRUE(discovery_body.at("error").is_string());
+  }
+
+  EXPECT_EQ(admin.post("/api/cameras/onvif/probe", json::object()).status, 422);
+  const Reply invalid_url =
+      admin.post("/api/cameras/onvif/probe",
+                 json{{"device_url", "ftp://192.168.1.50/device"}, {"timeout_seconds", 0.5}});
+  ASSERT_EQ(invalid_url.status, 200) << invalid_url.body;
+  EXPECT_FALSE(invalid_url.json_body().at("ok").get<bool>());
+
+  const std::string secret = "super-secret-onvif-pass";
+  const Reply unreachable =
+      admin.post("/api/cameras/onvif/probe",
+                 json{{"device_url", "http://127.0.0.1:9/onvif/device_service"},
+                      {"username", "admin"},
+                      {"password", secret},
+                      {"timeout_seconds", 0.5}});
+  ASSERT_EQ(unreachable.status, 200) << unreachable.body;
+  EXPECT_FALSE(unreachable.json_body().at("ok").get<bool>());
+  EXPECT_TRUE(unreachable.json_body().at("error").is_string());
+  EXPECT_EQ(unreachable.body.find(secret), std::string::npos);
+
+  const Reply embedded =
+      admin.post("/api/cameras/onvif/probe",
+                 json{{"device_url", "http://admin:" + secret +
+                                         "@192.168.1.50/onvif/device_service"},
+                      {"timeout_seconds", 0.5}});
+  ASSERT_EQ(embedded.status, 200) << embedded.body;
+  EXPECT_FALSE(embedded.json_body().at("ok").get<bool>());
+  EXPECT_EQ(embedded.body.find(secret), std::string::npos);
+}
+
 TEST_F(ApiMediaSystemTest, SystemHealthLogsDiagnosticsBackupAndRestore) {
   HttpSession admin = create_session();
   const Reply health = admin.get("/api/system/health");

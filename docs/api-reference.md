@@ -60,6 +60,8 @@ unsupported media type, 422 validation error, 429 rate limited, 5xx internal.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/cameras` | List cameras (never returns literal stream URLs; `{transport, analysis_width, analysis_height, url_env, has_url}`) |
+| POST | `/api/cameras/discover` | Admin CSRF; WS-Discovery UDP probe (`timeout_seconds` 0.2–5); returns `{ok, devices[{endpoint_reference, xaddr, xaddrs, name, location, types, scopes}]}` or `{ok:false,error}` |
+| POST | `/api/cameras/onvif/probe` | Admin CSRF; probe ONVIF device (`device_url`, `username?`, `password?`, `profile_token?`, `timeout_seconds`); returns `{ok, device_url, media_service_url, info, profiles[{token,name,width,height,fps,stream_uri}]}` with credentials stripped from URIs |
 | POST | `/api/cameras/test` | Test `{url, transport?, width?, height?, timeout_seconds?}` via isolated media child; returns `{ok, width, height, snapshot_base64}` or error |
 | POST | `/api/cameras/{id}/snapshot` | Capture JPEG snapshot (audited) |
 | GET | `/api/cameras/{id}/preview.jpg` | Latest annotated preview JPEG (404 until requested/rendered) |

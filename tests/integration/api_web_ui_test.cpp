@@ -162,6 +162,12 @@ TEST_F(ApiWebUiTest, ScriptsAvoidInlineHandlersAndDangerousPatterns) {
       EXPECT_EQ(script.body.find("z_score"), std::string::npos);
     }
   }
+  // Guided setup includes the ONVIF discovery/probe onboarding flow.
+  const Reply wizard = anonymous.get("/wizard.js", /*use_auth=*/false);
+  ASSERT_EQ(wizard.status, 200);
+  EXPECT_NE(wizard.body.find("/api/cameras/discover"), std::string::npos);
+  EXPECT_NE(wizard.body.find("/api/cameras/onvif/probe"), std::string::npos);
+
   // The guard page never links to admin/configuration/settings panels.
   const Reply guard = anonymous.get("/guard", /*use_auth=*/false);
   ASSERT_EQ(guard.status, 200);

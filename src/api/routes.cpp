@@ -41,6 +41,7 @@
 #include "core/time.hpp"
 #include "core/version.hpp"
 #include "evidence/evidence_service.hpp"
+#include "onvif/onvif.hpp"
 #include "store/alert_repo.hpp"
 #include "store/config_repo.hpp"
 #include "store/event_repo.hpp"
@@ -59,6 +60,18 @@ constexpr const char* kJsonContentType = "application/json; charset=utf-8";
 constexpr const char* kSessionCookie = "safe_sentinel_session";
 constexpr const char* kCsrfCookie = "safe_sentinel_csrf";
 constexpr std::size_t kBackupRetentionCount = 20;
+
+std::string trim_copy_text(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                           text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                           text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return std::string(text);
+}
 
 void prune_backup_archives(const std::filesystem::path& backup_dir, std::size_t keep) {
   if (keep == 0) {
@@ -1315,6 +1328,120 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
       }
     }
     set_json(res, 200, json{{"cameras", std::move(cameras)}});
+  });
+
+  server.Post("/api/cameras/discover", [&ctx](const httplib::Request& req,
+                                             httplib::Response& res) {
+    const auto context = require_auth(req, res, ctx, Role::admin, /*check_csrf=*/true);
+    if (!context) {
+      return;
+    }
+    json body;
+    if (!parse_json_object(req, res, body)) {
+      return;
+    }
+    const double timeout_seconds =
+        body.contains("timeout_seconds") && body.at("timeout_seconds").is_number()
+            ? body.at("timeout_seconds").get<double>()
+            : 2.0;
+    const int timeout_ms =
+        static_cast<int>(std::clamp(timeout_seconds, 0.2, 5.0) * 1000.0);
+    onvif::OnvifDiscoveryOptions options;
+    options.timeout_ms = timeout_ms;
+    const auto discovered = onvif::discover(options);
+    audit_action(ctx, context->user.username, "camera.discover",
+                 json{{"ok", discovered.ok()},
+                      {"count", discovered.ok() ? discovered.value().size() : 0U}}, req);
+    if (!discovered) {
+      set_json(res, 200, json{{"ok", false},
+                              {"error", core::redact::text(discovered.error().message)}});
+      return;
+    }
+    json devices = json::array();
+    for (const onvif::DiscoveredDevice& device : discovered.value()) {
+      devices.push_back(json{{"endpoint_reference", device.endpoint_reference},
+                             {"xaddr", device.xaddr},
+                             {"xaddrs", device.xaddrs},
+                             {"name", device.name},
+                             {"location", device.location},
+                             {"types", device.types},
+                             {"scopes", device.scopes}});
+    }
+    set_json(res, 200, json{{"ok", true}, {"devices", std::move(devices)}});
+  });
+
+  server.Post("/api/cameras/onvif/probe", [&ctx](const httplib::Request& req,
+                                                  httplib::Response& res) {
+    const auto context = require_auth(req, res, ctx, Role::admin, /*check_csrf=*/true);
+    if (!context) {
+      return;
+    }
+    json body;
+    if (!parse_json_object(req, res, body)) {
+      return;
+    }
+    const std::string device_url = trim_copy_text(
+        body.contains("device_url") && body.at("device_url").is_string()
+            ? body.at("device_url").get<std::string>()
+            : (body.contains("xaddr") && body.at("xaddr").is_string()
+                   ? body.at("xaddr").get<std::string>()
+                   : std::string{}));
+    if (device_url.empty()) {
+      set_error(res, 422, "validation_error", "device_url is required");
+      return;
+    }
+    const std::string username =
+        body.contains("username") && body.at("username").is_string()
+            ? body.at("username").get<std::string>()
+            : std::string{};
+    const std::string password =
+        body.contains("password") && body.at("password").is_string()
+            ? body.at("password").get<std::string>()
+            : std::string{};
+    const std::string profile_token =
+        body.contains("profile_token") && body.at("profile_token").is_string()
+            ? body.at("profile_token").get<std::string>()
+            : std::string{};
+    if (username.size() > 128 || password.size() > 256 || profile_token.size() > 128) {
+      set_error(res, 422, "validation_error", "ONVIF credentials or profile token are too long");
+      return;
+    }
+    const double timeout_seconds =
+        body.contains("timeout_seconds") && body.at("timeout_seconds").is_number()
+            ? body.at("timeout_seconds").get<double>()
+            : 8.0;
+    const int timeout_ms =
+        static_cast<int>(std::clamp(timeout_seconds, 0.5, 20.0) * 1000.0);
+    const auto probed =
+        onvif::probe_device(device_url, username, password, profile_token, timeout_ms);
+    const json audit_fields{{"ok", probed.ok()},
+                            {"device_url", core::redact::text(device_url)}};
+    audit_action(ctx, context->user.username, "camera.onvif_probe", audit_fields, req);
+    if (!probed) {
+      set_json(res, 200, json{{"ok", false},
+                              {"error", core::redact::text(probed.error().message)}});
+      return;
+    }
+    const onvif::OnvifProbeResult& result = probed.value();
+    json profiles = json::array();
+    for (const onvif::OnvifProfile& profile : result.profiles) {
+      profiles.push_back(json{{"token", profile.token},
+                              {"name", profile.name},
+                              {"width", profile.width},
+                              {"height", profile.height},
+                              {"fps", profile.fps},
+                              {"stream_uri", profile.stream_uri}});
+    }
+    set_json(res, 200,
+             json{{"ok", true},
+                  {"device_url", result.device_url},
+                  {"media_service_url", result.media_service_url},
+                  {"info", json{{"manufacturer", result.info.manufacturer},
+                                {"model", result.info.model},
+                                {"firmware_version", result.info.firmware_version},
+                                {"serial_number", result.info.serial_number},
+                                {"hardware_id", result.info.hardware_id}}},
+                  {"profiles", std::move(profiles)}});
   });
 
   server.Post("/api/cameras/test", [&ctx](const httplib::Request& req, httplib::Response& res) {

@@ -28,6 +28,7 @@
     success: false,
     cameraIndex: -1,
     camera: { id: '', name: '', url: '', urlEnv: '', transport: 'tcp', width: 1280, height: 720, tested: false, snapshotUrl: '', note: '' },
+    onvif: { devices: [], selected: -1, deviceUrl: '', username: '', password: '', info: null, profiles: [], selectedProfile: 0, busy: false, probing: false, message: '', deviceName: '' },
     zones: [],
     activeZone: 0,
     editor: { tool: 'select', pending: [], rectStart: null, rectPreview: null, arrowStart: null, drag: null, hover: null, undo: [], redo: [], image: null, view: { x: 0, y: 0, w: 1, h: 1 } },
@@ -207,6 +208,7 @@
       container.innerHTML = '<div class="card"><div class="form-error">' + esc(err.message || 'Could not load configuration') + '</div></div>';
       return;
     }
+    W.onvif = { devices: [], selected: -1, deviceUrl: '', username: '', password: '', info: null, profiles: [], selectedProfile: 0, busy: false, probing: false, message: '', deviceName: '' };
     if (!W.resizeBound) {
       W.resizeBound = true;
       window.addEventListener('resize', function () {
@@ -473,6 +475,37 @@
     else { renderReviewStep(body); }
   }
 
+  function withRtspCredentials(uri, username, password) {
+    if (!uri) { return ''; }
+    if (!username && !password) { return uri; }
+    if (uri.indexOf('rtsp://') !== 0 && uri.indexOf('rtsps://') !== 0) { return uri; }
+    var schemeEnd = uri.indexOf('://') + 3;
+    var rest = uri.slice(schemeEnd);
+    var slash = rest.indexOf('/');
+    var authority = slash === -1 ? rest : rest.slice(0, slash);
+    if (authority.indexOf('@') !== -1) { return uri; }
+    var userinfo = '';
+    if (username) {
+      userinfo = encodeURIComponent(username) + ':' + encodeURIComponent(password || '');
+    } else if (password) {
+      userinfo = ':' + encodeURIComponent(password);
+    }
+    if (!userinfo) { return uri; }
+    return uri.slice(0, schemeEnd) + userinfo + '@' + rest;
+  }
+
+  function applyOnvifProfile() {
+    if (!W.onvif.profiles.length) { return; }
+    var index = Math.max(0, Math.min(W.onvif.profiles.length - 1, Number(W.onvif.selectedProfile) || 0));
+    W.onvif.selectedProfile = index;
+    var profile = W.onvif.profiles[index];
+    if (!profile || !profile.stream_uri) { return; }
+    W.camera.url = withRtspCredentials(profile.stream_uri, W.onvif.username, W.onvif.password);
+    W.camera.tested = false;
+    W.camera.snapshotUrl = '';
+    if (!W.camera.name && W.onvif.deviceName) { W.camera.name = W.onvif.deviceName; }
+  }
+
   function renderCameraStep(body) {
     var cameras = W.doc.cameras || [];
     var options = cameras.map(function (cam, index) {
@@ -483,12 +516,53 @@
     } else {
       options += '<option value="-1"' + (W.cameraIndex === -1 ? ' selected' : '') + '>+ Add a new camera</option>';
     }
+    var onvifDevices = W.onvif.devices.map(function (device, index) {
+      var label = (device.name || 'ONVIF camera') + (device.location ? ' · ' + device.location : '') + ' · ' + device.xaddr;
+      return '<option value="' + index + '"' + (index === W.onvif.selected ? ' selected' : '') + '>' + esc(label) + '</option>';
+    }).join('');
+    var onvifProfiles = W.onvif.profiles.map(function (profile, index) {
+      var label = (profile.name || profile.token || ('Stream ' + (index + 1)));
+      if (profile.width && profile.height) { label += ' · ' + profile.width + '×' + profile.height; }
+      if (profile.fps) { label += ' · ' + profile.fps + ' fps'; }
+      return '<option value="' + index + '"' + (index === W.onvif.selectedProfile ? ' selected' : '') + '>' + esc(label) + '</option>';
+    }).join('');
+    var onvifInfo = '';
+    if (W.onvif.info) {
+      var parts = [];
+      if (W.onvif.info.manufacturer) { parts.push(W.onvif.info.manufacturer); }
+      if (W.onvif.info.model) { parts.push(W.onvif.info.model); }
+      if (W.onvif.info.firmware_version) { parts.push('firmware ' + W.onvif.info.firmware_version); }
+      onvifInfo = parts.length ? '<div class="wiz-onvif-info">Connected: <strong>' + esc(parts.join(' ')) + '</strong></div>' : '';
+    }
+    var onvifPanel =
+      '<div class="span-all wiz-onvif-panel">' +
+      '  <div class="wiz-onvif-head">' +
+      '    <div><strong>Network cameras (ONVIF)</strong><span class="muted small">Find cameras on the local network, read their stream address, then test the picture.</span></div>' +
+      '    <button type="button" class="btn" id="wiz-onvif-discover"' + (W.onvif.busy ? ' disabled' : '') + '>' + (W.onvif.busy ? 'Searching…' : 'Find ONVIF cameras') + '</button>' +
+      '  </div>' +
+      (W.onvif.message ? '<div class="wiz-onvif-message">' + esc(W.onvif.message) + '</div>' : '') +
+      (onvifDevices ?
+        '<label class="wiz-onvif-field">Discovered camera <select id="wiz-onvif-device"><option value="">Choose a camera…</option>' + onvifDevices + '</select></label>' : '') +
+      '  <div class="wiz-onvif-grid">' +
+      '    <label class="span-all">ONVIF camera address <input id="wiz-onvif-url" value="' + esc(W.onvif.deviceUrl) + '" placeholder="http://192.168.1.50/onvif/device_service" autocomplete="off"></label>' +
+      '    <label>ONVIF username <input id="wiz-onvif-user" value="' + esc(W.onvif.username) + '" autocomplete="off"></label>' +
+      '    <label>ONVIF password <input id="wiz-onvif-pass" type="password" value="' + esc(W.onvif.password) + '" autocomplete="off"></label>' +
+      '  </div>' +
+      '  <div class="wiz-test-row">' +
+      '    <button type="button" class="btn" id="wiz-onvif-probe"' + (W.onvif.probing ? ' disabled' : '') + '>' + (W.onvif.probing ? 'Reading…' : 'Read stream address') + '</button>' +
+      '    <span class="muted small">Uses the camera\'s ONVIF interface. The password is only used for this request and is not saved by this step.</span>' +
+      '  </div>' +
+      onvifInfo +
+      (onvifProfiles ?
+        '<label class="wiz-onvif-field">Camera stream <select id="wiz-onvif-profile">' + onvifProfiles + '</select></label>' : '') +
+      '</div>';
     body.innerHTML =
       '<div class="wiz-card">' +
-      '  <div class="wiz-card-head"><h2>Connect your camera stream</h2><p class="muted">Paste the camera RTSP sub-stream URL or a recorded video file. “Test stream” shows a picture before we go on.</p></div>' +
+      '  <div class="wiz-card-head"><h2>Connect your camera stream</h2><p class="muted">Find an ONVIF camera on your network, or paste its RTSP sub-stream URL / recorded video file. “Test stream” shows a picture before we go on.</p></div>' +
       '  <div class="wiz-form-grid">' +
       '    <label>Camera <select id="wiz-camera-select">' + options + '</select></label>' +
       '    <label>Camera name <input id="wiz-camera-name" value="' + esc(W.camera.name) + '" placeholder="e.g. Gate 2 - Loading Bay"></label>' +
+      onvifPanel +
       '    <label class="span-all">Stream URL <input id="wiz-camera-url" value="' + esc(W.camera.url) + '" placeholder="rtsp://user:password@192.168.1.50:554/Streaming/Channels/102 or C:/videos/sample.mp4" autocomplete="off"></label>' +
       '    <div class="span-all wiz-inline-note" id="wiz-camera-note">' +
              (W.camera.urlEnv
@@ -519,6 +593,7 @@
       W.editor.undo = [];
       W.editor.redo = [];
       loadCameraFromDoc(isNaN(index) ? -1 : index);
+      W.onvif = { devices: [], selected: -1, deviceUrl: '', username: '', password: '', info: null, profiles: [], selectedProfile: 0, busy: false, probing: false, message: '', deviceName: '' };
       setError('');
       renderShell();
     });
@@ -528,6 +603,112 @@
     $('wiz-camera-width').addEventListener('input', function () { W.camera.width = Math.max(160, Number(this.value) || 1280); });
     $('wiz-camera-height').addEventListener('input', function () { W.camera.height = Math.max(120, Number(this.value) || 720); });
     $('wiz-test-stream').addEventListener('click', testCameraStream);
+    if ($('wiz-onvif-discover')) { $('wiz-onvif-discover').addEventListener('click', discoverOnvifCameras); }
+    if ($('wiz-onvif-device')) {
+      $('wiz-onvif-device').addEventListener('change', function () {
+        var index = Number(this.value);
+        if (isNaN(index) || index < 0 || index >= W.onvif.devices.length) { return; }
+        W.onvif.selected = index;
+        W.onvif.deviceUrl = W.onvif.devices[index].xaddr || '';
+        W.onvif.deviceName = W.onvif.devices[index].name || '';
+        W.onvif.info = null;
+        W.onvif.profiles = [];
+        W.onvif.selectedProfile = 0;
+        renderStep();
+      });
+    }
+    if ($('wiz-onvif-url')) { $('wiz-onvif-url').addEventListener('input', function () { W.onvif.deviceUrl = this.value; }); }
+    if ($('wiz-onvif-user')) { $('wiz-onvif-user').addEventListener('input', function () { W.onvif.username = this.value; }); }
+    if ($('wiz-onvif-pass')) { $('wiz-onvif-pass').addEventListener('input', function () { W.onvif.password = this.value; }); }
+    if ($('wiz-onvif-probe')) { $('wiz-onvif-probe').addEventListener('click', probeOnvifCamera); }
+    if ($('wiz-onvif-profile')) {
+      $('wiz-onvif-profile').addEventListener('change', function () {
+        W.onvif.selectedProfile = Number(this.value) || 0;
+        applyOnvifProfile();
+        renderStep();
+      });
+    }
+  }
+
+  async function discoverOnvifCameras() {
+    if (W.onvif.busy) { return; }
+    W.onvif.busy = true;
+    W.onvif.message = 'Searching the local network for ONVIF cameras…';
+    renderStep();
+    try {
+      var result = await SS.api('POST', '/api/cameras/discover', { timeout_seconds: 2.5 });
+      if (!result || result.ok === false) {
+        throw new Error((result && result.error) || 'ONVIF discovery failed');
+      }
+      W.onvif.devices = Array.isArray(result.devices) ? result.devices : [];
+      W.onvif.selected = -1;
+      W.onvif.info = null;
+      W.onvif.profiles = [];
+      if (W.onvif.devices.length > 0) {
+        W.onvif.selected = 0;
+        W.onvif.deviceUrl = W.onvif.devices[0].xaddr || '';
+        W.onvif.deviceName = W.onvif.devices[0].name || '';
+        W.onvif.message = 'Found ' + W.onvif.devices.length + ' camera' + (W.onvif.devices.length === 1 ? '' : 's') + '. Choose a camera, enter its ONVIF username and password, then click Read stream address.';
+      } else {
+        W.onvif.message = 'No ONVIF cameras answered. You can enter the camera ONVIF address manually or paste its RTSP URL below.';
+      }
+    } catch (err) {
+      W.onvif.message = err.message || 'ONVIF discovery failed';
+    } finally {
+      W.onvif.busy = false;
+      renderStep();
+    }
+  }
+
+  async function probeOnvifCamera() {
+    if (W.onvif.probing) { return; }
+    var deviceUrl = ($('wiz-onvif-url') ? $('wiz-onvif-url').value : W.onvif.deviceUrl || '').trim();
+    var username = $('wiz-onvif-user') ? $('wiz-onvif-user').value : W.onvif.username || '';
+    var password = $('wiz-onvif-pass') ? $('wiz-onvif-pass').value : W.onvif.password || '';
+    if (!deviceUrl) {
+      setError('Choose a discovered camera or enter its ONVIF address.');
+      return;
+    }
+    W.onvif.deviceUrl = deviceUrl;
+    W.onvif.username = username;
+    W.onvif.password = password;
+    W.onvif.probing = true;
+    W.onvif.message = 'Asking the camera for its streams…';
+    setError('');
+    renderStep();
+    try {
+      var result = await SS.api('POST', '/api/cameras/onvif/probe', {
+        device_url: deviceUrl,
+        username: username,
+        password: password,
+        timeout_seconds: 8
+      });
+      if (!result || !result.ok) {
+        throw new Error((result && result.error) || 'Could not read the camera streams');
+      }
+      W.onvif.info = result.info || {};
+      W.onvif.profiles = Array.isArray(result.profiles) ? result.profiles : [];
+      W.onvif.selectedProfile = 0;
+      W.onvif.deviceUrl = result.device_url || deviceUrl;
+      var info = W.onvif.info || {};
+      var label = [info.manufacturer, info.model].filter(function (part) { return part; }).join(' ');
+      var nameStillEmpty = !W.camera.name;
+      if (nameStillEmpty) {
+        W.camera.name = W.onvif.deviceName || info.model || label || '';
+      }
+      applyOnvifProfile();
+      if (nameStillEmpty && $('wiz-camera-name')) { $('wiz-camera-name').value = W.camera.name; }
+      W.onvif.message = (label ? 'Connected to ' + label + '. ' : 'Connected. ') +
+        (W.onvif.profiles.length > 1 ? 'Choose the stream you want to use.' : 'Stream address filled in below.') +
+        ' Press Test stream to check the picture.';
+      W.onvif.probing = false;
+      renderStep();
+    } catch (err) {
+      W.onvif.message = err.message || 'Could not read the camera streams';
+      W.onvif.probing = false;
+      renderStep();
+      setError(W.onvif.message);
+    }
   }
 
   async function testCameraStream() {
