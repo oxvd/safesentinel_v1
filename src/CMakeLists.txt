@@ -143,6 +143,7 @@ add_library(sentinel_vision STATIC
   vision/onnx_runtime_backend.cpp
   vision/privacy_mask.cpp
   vision/motion_gate.cpp
+  vision/perception_metrics.cpp
   vision/inference.cpp
 )
 add_library(sentinel::vision ALIAS sentinel_vision)

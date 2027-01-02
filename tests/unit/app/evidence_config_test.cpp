@@ -87,7 +87,7 @@ TEST(EvidenceConfigTest, ParsesExampleConfig) {
   const auto& camera = config.cameras[0];
   EXPECT_EQ(camera.camera_id, "yard_cam_04");
   EXPECT_EQ(camera.camera_name, "Gate 2 - Loading Bay 2");
-  EXPECT_DOUBLE_EQ(camera.evidence_fps, 5.0);
+  EXPECT_DOUBLE_EQ(camera.evidence_fps, 12.0);
   ASSERT_EQ(camera.privacy_masks.size(), 1U);
   EXPECT_EQ(camera.privacy_masks[0].id, "neighbor_property");
   EXPECT_TRUE(camera.privacy_masks[0].exclude_from_evidence);

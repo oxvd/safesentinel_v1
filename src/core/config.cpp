@@ -369,9 +369,53 @@ class SemanticValidator {
     return classes;
   }
 
+  // Warn when the effective idle/track keep-alive cadence cannot satisfy the
+  // tracker's confirmation or lost-track windows. This turns a silent
+  // stationary-track miss (heartbeat slower than tracker lifetimes) into a
+  // visible configuration warning. Mirrors runtime-config section replacement:
+  // a camera runtime_overrides section replaces the whole runtime section.
+  void validate_timing_alignment(const Json& gate, const Json& tracker, double analysis_fps,
+                                 const std::string& path) {
+    if (!gate.value("enabled", true) || !(analysis_fps > 0.0)) {
+      return;
+    }
+    const double heartbeat = gate.value("heartbeat_seconds", 5.0);
+    const double keepalive = gate.value("track_keepalive_seconds", 1.0);
+    if (!(heartbeat > 0.0) || !(keepalive > 0.0)) {
+      return;
+    }
+    const int min_hits = tracker.value("min_hits_to_confirm", 3);
+    const double confirm_window = tracker.value("confirm_window_seconds", 3.0);
+    const double max_lost = tracker.value("max_lost_seconds", 2.0);
+    const double requested_cadence = std::min(heartbeat, keepalive);
+    // Detection only happens on sampled analysis frames; round the cadence up
+    // to a whole number of analysis intervals.
+    const double frames = std::ceil(requested_cadence * analysis_fps - 1e-9);
+    const double effective_cadence = frames / analysis_fps;
+    if (min_hits > 1 &&
+        effective_cadence * static_cast<double>(min_hits - 1) > confirm_window + 1e-9) {
+      report_.add_warning(
+          path, "tracker_confirm_unreachable",
+          "keep-alive cadence " + format_double(effective_cadence) +
+              " s needs " + format_double(effective_cadence * static_cast<double>(min_hits - 1)) +
+              " s for " + std::to_string(min_hits) + " hits, exceeding confirm_window_seconds " +
+              format_double(confirm_window) +
+              "; lower track_keepalive_seconds/heartbeat_seconds or raise analysis_fps");
+    }
+    if (effective_cadence > max_lost + 1e-9) {
+      report_.add_warning(
+          path, "tracker_lost_before_keepalive",
+          "keep-alive cadence " + format_double(effective_cadence) +
+              " s exceeds max_lost_seconds " + format_double(max_lost) +
+              "; tracks can expire before the next heartbeat");
+    }
+  }
+
   void validate_runtime(const Json& runtime, const ModelClasses& model_classes) {
     const double analysis_fps = runtime.at("analysis_fps").get<double>();
     const double evidence_fps = runtime.at("evidence_fps").get<double>();
+    validate_timing_alignment(runtime.at("motion_gate"), runtime.at("tracker"), analysis_fps,
+                              "/runtime");
     if (evidence_fps < analysis_fps) {
       report_.add_warning("/runtime/evidence_fps", "evidence_fps_below_analysis_fps",
                           "evidence_fps " + format_double(evidence_fps) +
@@ -449,6 +493,19 @@ class SemanticValidator {
           report_.add_warning(overrides_path, "evidence_fps_below_analysis_fps",
                               "camera effective evidence_fps " + format_double(evidence_fps) +
                                   " is below effective analysis_fps " + format_double(analysis_fps));
+        }
+        if (overrides.contains("analysis_fps") || overrides.contains("motion_gate") ||
+            overrides.contains("tracker")) {
+          static const Json empty = Json::object();
+          const Json& gate = overrides.contains("motion_gate")
+                                 ? overrides.at("motion_gate")
+                                 : (runtime.contains("motion_gate") ? runtime.at("motion_gate")
+                                                                    : empty);
+          const Json& tracker = overrides.contains("tracker")
+                                    ? overrides.at("tracker")
+                                    : (runtime.contains("tracker") ? runtime.at("tracker")
+                                                                   : empty);
+          validate_timing_alignment(gate, tracker, analysis_fps, overrides_path);
         }
       }
 

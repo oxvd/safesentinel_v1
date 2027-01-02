@@ -87,26 +87,53 @@ std::optional<vision::ModelFamily> parse_model_family(std::string_view family) {
   return std::nullopt;
 }
 
-void apply_threshold_map(const json* thresholds, bool is_min_box_width,
+enum class ThresholdMap {
+  confidence,
+  min_box_width,
+  min_box_height,
+  min_box_area,
+};
+
+void apply_threshold_map(const json* values, ThresholdMap field,
                          vision::AdapterSettings& settings) {
-  if (thresholds == nullptr) {
+  if (values == nullptr) {
     return;
   }
-  for (const auto& [key, value] : thresholds->items()) {
+  for (const auto& [key, value] : values->items()) {
     if (!value.is_number()) {
       continue;
     }
     const float number = value.get<float>();
-    if (key == "default") {
-      if (is_min_box_width) {
-        settings.min_box_width_default = number;
-      } else {
-        settings.confidence_default = number;
-      }
-    } else if (is_min_box_width) {
-      settings.min_box_width_by_class[key] = number;
-    } else {
-      settings.confidence_by_class[key] = number;
+    const bool is_default = key == "default";
+    switch (field) {
+      case ThresholdMap::confidence:
+        if (is_default) {
+          settings.confidence_default = number;
+        } else {
+          settings.confidence_by_class[key] = number;
+        }
+        break;
+      case ThresholdMap::min_box_width:
+        if (is_default) {
+          settings.min_box_width_default = number;
+        } else {
+          settings.min_box_width_by_class[key] = number;
+        }
+        break;
+      case ThresholdMap::min_box_height:
+        if (is_default) {
+          settings.min_box_height_default = number;
+        } else {
+          settings.min_box_height_by_class[key] = number;
+        }
+        break;
+      case ThresholdMap::min_box_area:
+        if (is_default) {
+          settings.min_box_area_default = number;
+        } else {
+          settings.min_box_area_by_class[key] = number;
+        }
+        break;
     }
   }
 }
@@ -304,7 +331,12 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
                            : vision::Normalization::scale_0_1;
   spec.layout = string_or(entry, "layout", "nchw") == "nhwc" ? vision::TensorLayout::nhwc
                                                              : vision::TensorLayout::nchw;
-  spec.resize_mode = string_or(entry, "resize_mode", "letterbox") == "stretch"
+  // Match each family's training/eval transform unless explicitly overridden:
+  // D-FINE resizes the full frame directly to the model input (stretch),
+  // while YOLO-style detectors train with letterbox padding.
+  const std::string resize_default =
+      *parsed_family == vision::ModelFamily::dfine ? "stretch" : "letterbox";
+  spec.resize_mode = string_or(entry, "resize_mode", resize_default) == "stretch"
                          ? vision::ResizeMode::stretch
                          : vision::ResizeMode::letterbox;
   if (string_or(entry, "dtype", "float32") != "float32") {
@@ -330,10 +362,14 @@ core::Result<VisionPipelineConfig> parse_vision_pipeline_config(
     return Error{ErrorCode::invalid_argument,
                  "model '" + model_id + "' class_map has no valid entries", config.camera_id};
   }
-  apply_threshold_map(find_object(inference, "confidence_threshold"), false,
-                      spec.adapter_settings);
-  apply_threshold_map(find_object(inference, "min_box_width_norm"), true,
-                      spec.adapter_settings);
+  apply_threshold_map(find_object(inference, "confidence_threshold"),
+                      ThresholdMap::confidence, spec.adapter_settings);
+  apply_threshold_map(find_object(inference, "min_box_width_norm"),
+                      ThresholdMap::min_box_width, spec.adapter_settings);
+  apply_threshold_map(find_object(inference, "min_box_height_norm"),
+                      ThresholdMap::min_box_height, spec.adapter_settings);
+  apply_threshold_map(find_object(inference, "min_box_area_norm"),
+                      ThresholdMap::min_box_area, spec.adapter_settings);
 
   core::Result<sentinel::rules::CameraRuleSet> rule_set =
       sentinel::rules::parse_camera_rules(document, config.camera_id);

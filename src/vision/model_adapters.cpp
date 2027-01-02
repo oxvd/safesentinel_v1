@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -139,6 +140,30 @@ float AdapterSettings::min_box_width(const std::string& class_name) const {
   return it == min_box_width_by_class.end() ? min_box_width_default : it->second;
 }
 
+float AdapterSettings::min_box_height(const std::string& class_name) const {
+  const auto it = min_box_height_by_class.find(class_name);
+  return it == min_box_height_by_class.end() ? min_box_height_default : it->second;
+}
+
+float AdapterSettings::min_box_area(const std::string& class_name) const {
+  const auto it = min_box_area_by_class.find(class_name);
+  return it == min_box_area_by_class.end() ? min_box_area_default : it->second;
+}
+
+bool AdapterSettings::passes_size_filters(const Detection& detection,
+                                          const std::string& class_name) const {
+  const float width = detection.x2 - detection.x1;
+  const float height = detection.y2 - detection.y1;
+  if (!std::isfinite(width) || !std::isfinite(height) || !(width > 0.0F) ||
+      !(height > 0.0F)) {
+    return false;
+  }
+  if (width < min_box_width(class_name) || height < min_box_height(class_name)) {
+    return false;
+  }
+  return (width * height) >= min_box_area(class_name);
+}
+
 std::vector<Detection> class_agnostic_nms(std::vector<Detection> detections, float iou_threshold,
                                           std::size_t max_detections) {
   std::stable_sort(detections.begin(), detections.end(),
@@ -207,6 +232,10 @@ std::vector<Detection> DfineAdapter::decode(const std::vector<Ort::Value>& outpu
     if (!std::isfinite(score)) {
       continue;
     }
+    if (labels[i] < std::numeric_limits<int>::min() ||
+        labels[i] > std::numeric_limits<int>::max()) {
+      continue;
+    }
     const int class_id = static_cast<int>(labels[i]);
     const auto class_it = settings_.class_map.find(class_id);
     if (class_it == settings_.class_map.end()) {
@@ -221,7 +250,7 @@ std::vector<Detection> DfineAdapter::decode(const std::vector<Ort::Value>& outpu
     if (!map_model_box(meta, box[0], box[1], box[2], box[3], detection)) {
       continue;
     }
-    if ((detection.x2 - detection.x1) < settings_.min_box_width(class_name)) {
+    if (!settings_.passes_size_filters(detection, class_name)) {
       continue;
     }
     detection.class_id = class_id;
@@ -257,7 +286,8 @@ std::vector<Detection> YoloV8Adapter::decode(const std::vector<Ort::Value>& outp
   const std::int64_t channels = layout->channels;
   const std::int64_t anchors = layout->anchors;
   const std::int64_t class_count = channels - 4;
-  if (class_count <= 0) {
+  if (class_count <= 0 ||
+      class_count > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
     return candidates;
   }
   const float* data = outputs[0].GetTensorData<float>();
@@ -300,7 +330,7 @@ std::vector<Detection> YoloV8Adapter::decode(const std::vector<Ort::Value>& outp
                        detection)) {
       continue;
     }
-    if ((detection.x2 - detection.x1) < settings_.min_box_width(class_name)) {
+    if (!settings_.passes_size_filters(detection, class_name)) {
       continue;
     }
     detection.class_id = best_class;
@@ -336,7 +366,9 @@ std::vector<Detection> GenericNmsAdapter::decode(const std::vector<Ort::Value>& 
     const float* entry = data + row * 6U;
     const float score = entry[4];
     const float raw_class = entry[5];
-    if (!std::isfinite(score) || !std::isfinite(raw_class)) {
+    if (!std::isfinite(score) || !std::isfinite(raw_class) ||
+        raw_class < static_cast<float>(std::numeric_limits<int>::min()) ||
+        raw_class > static_cast<float>(std::numeric_limits<int>::max())) {
       continue;
     }
     const int class_id = static_cast<int>(std::lround(raw_class));
@@ -352,7 +384,7 @@ std::vector<Detection> GenericNmsAdapter::decode(const std::vector<Ort::Value>& 
     if (!map_model_box(meta, entry[0], entry[1], entry[2], entry[3], detection)) {
       continue;
     }
-    if ((detection.x2 - detection.x1) < settings_.min_box_width(class_name)) {
+    if (!settings_.passes_size_filters(detection, class_name)) {
       continue;
     }
     detection.class_id = class_id;

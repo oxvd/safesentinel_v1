@@ -38,8 +38,8 @@ TEST(VisionConfigTest, ParsesExampleConfig) {
 
   EXPECT_EQ(config.camera_id, "yard_cam_04");
   EXPECT_EQ(config.camera_name, "Gate 2 - Loading Bay 2");
-  EXPECT_DOUBLE_EQ(config.analysis_fps, 3.0);
-  EXPECT_DOUBLE_EQ(config.evidence_fps, 5.0);
+  EXPECT_DOUBLE_EQ(config.analysis_fps, 6.0);
+  EXPECT_DOUBLE_EQ(config.evidence_fps, 12.0);
   EXPECT_EQ(config.stream_width, 1280);
   EXPECT_EQ(config.stream_height, 720);
 
@@ -90,15 +90,20 @@ TEST(VisionConfigTest, ParsesExampleConfig) {
   EXPECT_EQ(model.color_order, sentinel::vision::ColorOrder::rgb);
   EXPECT_EQ(model.normalization, sentinel::vision::Normalization::scale_0_1);
   EXPECT_EQ(model.layout, sentinel::vision::TensorLayout::nchw);
-  EXPECT_EQ(model.resize_mode, sentinel::vision::ResizeMode::letterbox);
+  EXPECT_EQ(model.resize_mode, sentinel::vision::ResizeMode::stretch);
   EXPECT_EQ(model.adapter_settings.class_map.size(), 6U);
   EXPECT_EQ(model.adapter_settings.class_map.at(0), "person");
   EXPECT_EQ(model.adapter_settings.class_map.at(7), "truck");
-  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_default, 0.35F);
-  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_by_class.at("car"), 0.40F);
-  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_by_class.at("truck"), 0.40F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_default, 0.45F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_by_class.at("person"), 0.45F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_by_class.at("car"), 0.45F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.confidence_by_class.at("truck"), 0.45F);
   EXPECT_FLOAT_EQ(model.adapter_settings.min_box_width_default, 0.0F);
   EXPECT_FLOAT_EQ(model.adapter_settings.min_box_width_by_class.at("person"), 0.012F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.min_box_height_default, 0.015F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.min_box_height_by_class.at("person"), 0.02F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.min_box_area_default, 0.0003F);
+  EXPECT_FLOAT_EQ(model.adapter_settings.min_box_area_by_class.at("person"), 0.0005F);
   EXPECT_EQ(config.model_options.intra_op_threads, 2);
   EXPECT_EQ(config.model_options.inter_op_threads, 1);
   EXPECT_EQ(config.model_options.warmup_runs, 2);
@@ -114,6 +119,8 @@ TEST(VisionConfigTest, AppliesCameraOverridesAndModelRoot) {
        json{{"min_hits_to_confirm", 2},
             {"max_lost_seconds", 1.5},
             {"center_distance_gate", 0.08}}}};
+  document["runtime"]["inference"]["min_box_height_norm"] = json{{"default", 0.0}, {"person", 0.03}};
+  document["runtime"]["inference"]["min_box_area_norm"] = json{{"default", 0.0}, {"person", 0.002}};
   document["models"]["dfine_nano_coco_v1"]["resize_mode"] = "stretch";
   const auto parsed =
       parse_vision_pipeline_config(document, std::filesystem::path("/models-root"));
@@ -129,6 +136,10 @@ TEST(VisionConfigTest, AppliesCameraOverridesAndModelRoot) {
   EXPECT_EQ(config.tracker.trajectory_points, 30);
   EXPECT_FLOAT_EQ(config.tracker.center_distance_gate, 0.08F);
   EXPECT_EQ(config.model.resize_mode, sentinel::vision::ResizeMode::stretch);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_height_default, 0.0F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_height_by_class.at("person"), 0.03F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_area_default, 0.0F);
+  EXPECT_FLOAT_EQ(config.model.adapter_settings.min_box_area_by_class.at("person"), 0.002F);
   EXPECT_EQ(config.model.model_path,
             std::filesystem::path("/models-root") / "models" / "dfine_nano.onnx");
 }
@@ -170,4 +181,24 @@ TEST(VisionConfigTest, RejectsMissingCameraUnknownModelFamilyAndDtype) {
     ASSERT_FALSE(parsed.ok());
     EXPECT_EQ(parsed.error().code, ErrorCode::invalid_argument);
   }
+}
+
+TEST(VisionConfigTest, DefaultsResizeModeToFamilyTrainingTransform) {
+  json document = load_example();
+  document["models"]["dfine_nano_coco_v1"].erase("resize_mode");
+  const auto dfine = parse_vision_pipeline_config(document);
+  ASSERT_TRUE(dfine.ok()) << dfine.error().describe();
+  EXPECT_EQ(dfine.value().model.resize_mode, sentinel::vision::ResizeMode::stretch);
+
+  document["models"]["dfine_nano_coco_v1"]["family"] = "yolo_v8";
+  const auto yolo = parse_vision_pipeline_config(document);
+  ASSERT_TRUE(yolo.ok()) << yolo.error().describe();
+  EXPECT_EQ(yolo.value().model.resize_mode, sentinel::vision::ResizeMode::letterbox);
+
+  document["models"]["dfine_nano_coco_v1"]["resize_mode"] = "letterbox";
+  document["models"]["dfine_nano_coco_v1"]["family"] = "dfine";
+  const auto explicit_letterbox = parse_vision_pipeline_config(document);
+  ASSERT_TRUE(explicit_letterbox.ok()) << explicit_letterbox.error().describe();
+  EXPECT_EQ(explicit_letterbox.value().model.resize_mode,
+            sentinel::vision::ResizeMode::letterbox);
 }

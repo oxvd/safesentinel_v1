@@ -388,6 +388,10 @@ sentinel_add_unit_test(rules_rule_event_rotation_test
   SOURCES unit/rules/rule_event_rotation_test.cpp
   LIBRARIES sentinel::rules
 )
+sentinel_add_unit_test(vision_perception_metrics_test
+  SOURCES unit/vision/perception_metrics_test.cpp
+  LIBRARIES sentinel::vision
+)
 sentinel_add_unit_test(verify_config_test
   SOURCES unit/verify/verification_config_test.cpp
   LIBRARIES sentinel::verify
@@ -440,6 +444,13 @@ set_target_properties(sentinel-rig-probe PROPERTIES OUTPUT_NAME "sentinel-rig-pr
 target_link_libraries(sentinel-rig-probe PRIVATE sentinel::media)
 sentinel_apply_strict_warnings(sentinel-rig-probe)
 sentinel_apply_sanitizers(sentinel-rig-probe)
+
+# Perceiver accuracy evaluation harness (manual, labeled YOLO datasets; not CI).
+add_executable(sentinel-perception-eval tools/perception_eval.cpp)
+set_target_properties(sentinel-perception-eval PROPERTIES OUTPUT_NAME "sentinel-perception-eval")
+target_link_libraries(sentinel-perception-eval PRIVATE sentinel::vision opencv_imgcodecs)
+sentinel_apply_strict_warnings(sentinel-perception-eval)
+sentinel_apply_sanitizers(sentinel-perception-eval)
 
 # Evidence clip encoder benchmark harness (manual, not run in CI).
 add_executable(sentinel-clip-bench tools/clip_encoder_bench.cpp)

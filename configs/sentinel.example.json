@@ -11,8 +11,8 @@
     ]
   },
   "runtime": {
-    "analysis_fps": 3,
-    "evidence_fps": 5,
+    "analysis_fps": 6,
+    "evidence_fps": 12,
     "guard_ui": {
       "sound_enabled_default": true,
       "chime_volume": 0.3,
@@ -41,8 +41,10 @@
       "inter_op_threads": 1,
       "max_queue_depth": 16,
       "max_batch": 1,
-      "confidence_threshold": { "default": 0.35, "person": 0.35, "truck": 0.40, "car": 0.40 },
-      "min_box_width_norm": { "default": 0.0, "person": 0.012 }
+      "confidence_threshold": { "default": 0.45, "person": 0.45, "truck": 0.45, "car": 0.45 },
+      "min_box_width_norm": { "default": 0.0, "person": 0.012 },
+      "min_box_height_norm": { "default": 0.015, "person": 0.02 },
+      "min_box_area_norm": { "default": 0.0003, "person": 0.0005 }
     },
     "tracker": {
       "high_score_threshold": 0.5,
@@ -89,7 +91,7 @@
       "color_order": "rgb",
       "normalization": "scale_0_1",
       "layout": "nchw",
-      "resize_mode": "letterbox",
+      "resize_mode": "stretch",
       "dtype": "float32",
       "license": "Apache-2.0",
       "source": "https://github.com/Peterande/D-FINE",
@@ -112,7 +114,7 @@
         "stall_timeout_seconds": 8,
         "reconnect_backoff_seconds": [1, 2, 5, 10, 30]
       },
-      "runtime_overrides": { "analysis_fps": 3 },
+      "runtime_overrides": { "analysis_fps": 6 },
       "privacy_masks": [
         {
           "id": "neighbor_property",

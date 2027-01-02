@@ -263,6 +263,44 @@ TEST(DfineAdapterTest, MapsStretchResizeWithAnisotropicScale) {
   EXPECT_NEAR(detections[0].y2, 0.6F, 1e-5F);
 }
 
+TEST(DfineAdapterTest, FiltersMinimumHeightAndArea) {
+  AdapterSettings settings = basic_settings();
+  settings.min_box_height_by_class["person"] = 0.25F;
+  settings.min_box_area_by_class["person"] = 0.05F;
+  DfineAdapter adapter(settings);
+  const PreprocessMeta meta = identity_meta(100, 100);
+
+  std::vector<std::int64_t> labels{0, 0, 0};
+  std::vector<float> boxes{
+      10, 10, 50, 30,    // 0.40 x 0.20: height 0.20 < 0.25 -> dropped
+      10, 10, 20, 50,    // 0.10 x 0.40: area 0.04 < 0.05 -> dropped
+      50, 50, 90, 90,    // 0.40 x 0.40: kept
+  };
+  std::vector<float> scores{0.9F, 0.8F, 0.7F};
+  std::vector<Ort::Value> outputs;
+  outputs.push_back(make_i64(labels, {1, 3}));
+  outputs.push_back(make_f32(boxes, {1, 3, 4}));
+  outputs.push_back(make_f32(scores, {1, 3}));
+  const std::vector<Detection> detections = adapter.decode(outputs, meta);
+  ASSERT_EQ(detections.size(), 1U);
+  EXPECT_FLOAT_EQ(detections[0].score, 0.7F);
+  EXPECT_FLOAT_EQ(detections[0].x1, 0.5F);
+  EXPECT_FLOAT_EQ(detections[0].y2, 0.9F);
+}
+
+TEST(DfineAdapterTest, RejectsOutOfRangeLabels) {
+  DfineAdapter adapter(basic_settings());
+  const PreprocessMeta meta = identity_meta(100, 100);
+  std::vector<std::int64_t> labels{5000000000LL};
+  std::vector<float> boxes{10, 10, 30, 30};
+  std::vector<float> scores{0.99F};
+  std::vector<Ort::Value> outputs;
+  outputs.push_back(make_i64(labels, {1, 1}));
+  outputs.push_back(make_f32(boxes, {1, 1, 4}));
+  outputs.push_back(make_f32(scores, {1, 1}));
+  EXPECT_TRUE(adapter.decode(outputs, meta).empty());
+}
+
 TEST(DfineAdapterTest, RejectsMalformedOutputs) {
   DfineAdapter adapter(basic_settings());
   const PreprocessMeta meta = identity_meta(100, 100);
@@ -412,9 +450,10 @@ TEST(GenericNmsAdapterTest, DecodesRowsAndAppliesNms) {
       60, 60, 90, 90, 0.7F, 2.0F,   // car, kept
       0, 0, 20, 20, 0.99F, 7.0F,    // unknown class 7 -> dropped
       0, 0, 20, 20, 0.1F, 0.0F,     // below threshold -> dropped
+      40, 40, 60, 60, 0.99F, 1e30F, // out-of-range class -> dropped
   };
   std::vector<Ort::Value> outputs;
-  outputs.push_back(make_f32(rows, {5, 6}));
+  outputs.push_back(make_f32(rows, {6, 6}));
   const std::vector<Detection> detections = adapter.decode(outputs, meta);
   ASSERT_EQ(detections.size(), 2U);
   EXPECT_EQ(detections[0].class_name, "person");

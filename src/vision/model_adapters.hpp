@@ -14,16 +14,26 @@ namespace sentinel::vision {
 
 // Decode settings shared by all adapters (Section 6.4 / 8.2): class id mapping
 // through the model manifest, per-class confidence thresholds and optional
-// minimum normalized box width.
+// minimum normalized box width, height and area filters. All geometry is in
+// the original analysis frame's normalized [0,1] coordinates.
 struct AdapterSettings {
   std::map<int, std::string> class_map;
   float confidence_default = 0.35F;
   std::map<std::string, float> confidence_by_class;
   float min_box_width_default = 0.0F;
   std::map<std::string, float> min_box_width_by_class;
+  float min_box_height_default = 0.0F;
+  std::map<std::string, float> min_box_height_by_class;
+  float min_box_area_default = 0.0F;
+  std::map<std::string, float> min_box_area_by_class;
 
   [[nodiscard]] float confidence_threshold(const std::string& class_name) const;
   [[nodiscard]] float min_box_width(const std::string& class_name) const;
+  [[nodiscard]] float min_box_height(const std::string& class_name) const;
+  [[nodiscard]] float min_box_area(const std::string& class_name) const;
+  // True when width, height and area all meet their per-class thresholds.
+  [[nodiscard]] bool passes_size_filters(const Detection& detection,
+                                         const std::string& class_name) const;
 };
 
 struct NmsOptions {

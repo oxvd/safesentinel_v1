@@ -6,13 +6,17 @@ config history.
 
 ## Pipeline cadence and CPU
 
-- `runtime.analysis_fps` (default 3, max 6) drives motion gate, inference,
-  tracking and rules. Lower it to 2 for 8+ cameras on a low-power N100 if
-  inference queue depth grows or CPU stays above ~70%.
-- `runtime.evidence_fps` (default 5, max 30; match the camera's native FPS for
-  smooth clips) controls ring-buffer frames used for evidence clips; lowering
-  it reduces JPEG encode and disk load. The demo uses 12 FPS (native 12 FPS
-  source) for smooth 12 FPS H.264 clips; ring RAM is ~1.9 MB at 768x432.
+- `runtime.analysis_fps` (example/demo now 6, max 6) drives motion gate,
+  inference, tracking and rules. 6 FPS keeps per-step person movement under
+  the tracker's 0.30 IoU gate on moving subjects (see demo docs
+  `CORRECT-PERCEPTION-2027-01-02.md`). Lower it to 3, then 2, for 8+ cameras on
+  a low-power N100 if inference queue depth grows or CPU stays above ~70%;
+  validation warns if the effective keep-alive cadence can no longer satisfy
+  `tracker.confirm_window_seconds` or `max_lost_seconds`.
+- `runtime.evidence_fps` (example/demo 12, max 30; match the camera's native FPS
+  for smooth clips) controls ring-buffer frames used for evidence clips;
+  lowering it reduces JPEG encode and disk load. The demo uses 12 FPS (native
+  12 FPS source) for smooth 12 FPS H.264 clips; ring RAM is ~1.9 MB at 768x432.
 - Live dashboard video is clean MJPEG at up to 20 FPS only while a dashboard
   viewer is connected; detection/overlay boxes still update at `analysis_fps`.
   The browser receives all cameras on one multiplexed connection
@@ -27,11 +31,28 @@ config history.
 
 ## Detection thresholds
 
-- `inference.confidence_threshold` and `min_box_width_norm` support `default`
-  and per-class values. Raise confidence/width for night/IR false boxes; lower
-  for distant vehicles only if misses matter more than false boxes.
-- Check `analysis_width`/`analysis_height` in camera stream settings; 1280x720
-  is a good default sub-stream, 160x90 is only used by fixtures.
+- `inference.confidence_threshold`, `min_box_width_norm`,
+  `min_box_height_norm` and `min_box_area_norm` support `default` and
+  per-class values (all normalized to the original analysis frame). The shipped
+  example/demo use 0.45 confidence and conservative sliver guards (height 0.015
+  default / 0.02 person; area 0.0003 default / 0.0005 person; person width
+  0.012). On 400 held-out COCO val2017 images (1,805 labeled boxes) this cut
+  false boxes/image 56.5% and raised F1 8.6 pp versus letterbox/0.35, at a cost
+  of 4.4 pp recall (7.6 pp on small objects). If distant small-person recall
+  matters more, lower the threshold/drop the area guard after checking your own
+  labeled frames; do not tune blindly. Raise thresholds for night/IR false
+  boxes only with reviewed evidence.
+- `models.<id>.resize_mode` defaults to `stretch` for D-FINE (its training/eval
+  transform) and `letterbox` for YOLO/generic families; explicit config wins.
+  On held-out COCO val2017 stretch improved AP@0.5 by 2.9 pp and recall by
+  1.7 pp at a fixed threshold over letterbox.
+- Check `analysis_width`/`analysis_height` in camera stream settings: match the
+  camera/source resolution (demo source is 768x432; 1280x720 is a common
+  sub-stream for 1080p cameras). Do not upscale a small source.
+- Benchmark detector changes with `sentinel-perception-eval` on a labeled
+  YOLO-format set (see `tests/tools/perception_eval.cpp` and
+  `tests/tools/prepare_coco_subset.py`); raw unlabeled detection counts are not
+  accuracy evidence.
 - **Privacy masks:** draw them before zones; `exclude_from_analysis` prevents
   detection in neighbor/private areas, `exclude_from_evidence` blacks them out
   in snapshots/clips.

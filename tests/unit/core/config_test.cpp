@@ -403,6 +403,8 @@ TEST(ConfigTest, SchemaValidatesRuntimeRanges) {
       {R"({"runtime":{"inference":{"workers":0}}})", "/runtime/inference/workers"},
       {R"({"runtime":{"inference":{"confidence_threshold":{"default":1.2}}}})", "/runtime/inference/confidence_threshold/default"},
       {R"({"runtime":{"inference":{"min_box_width_norm":{"default":-0.1}}}})", "/runtime/inference/min_box_width_norm/default"},
+      {R"({"runtime":{"inference":{"min_box_height_norm":{"default":-0.1}}}})", "/runtime/inference/min_box_height_norm/default"},
+      {R"({"runtime":{"inference":{"min_box_area_norm":{"default":1.1}}}})", "/runtime/inference/min_box_area_norm/default"},
   };
   for (const auto& [patch, path] : rejections) {
     json document = valid_config();
@@ -413,6 +415,53 @@ TEST(ConfigTest, SchemaValidatesRuntimeRanges) {
     json document = valid_config();
     document["runtime"]["inference"]["confidence_threshold"] = parse_literal(R"({"person": 0.4})");
     expect_schema_rejects(document, "/runtime/inference/confidence_threshold");
+  }
+}
+
+TEST(ConfigTest, WarnsWhenKeepaliveCannotConfirmOrHoldTracks) {
+  {
+    json document = valid_config();
+    document["runtime"]["motion_gate"]["track_keepalive_seconds"] = 2.0;
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/runtime", "tracker_confirm_unreachable"))
+        << dump_report(report);
+    EXPECT_FALSE(has_warning(report, "/runtime", "tracker_lost_before_keepalive"))
+        << dump_report(report);
+  }
+  {
+    json document = valid_config();
+    document["runtime"]["motion_gate"]["heartbeat_seconds"] = 5.0;
+    document["runtime"]["motion_gate"]["track_keepalive_seconds"] = 2.0;
+    document["runtime"]["tracker"]["min_hits_to_confirm"] = 2;
+    document["runtime"]["tracker"]["max_lost_seconds"] = 1.5;
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_FALSE(has_warning(report, "/runtime", "tracker_confirm_unreachable"))
+        << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/runtime", "tracker_lost_before_keepalive"))
+        << dump_report(report);
+  }
+  {
+    json document = valid_config();
+    document["cameras"][0]["runtime_overrides"] = parse_literal(
+        R"({"analysis_fps": 3, "motion_gate": {"enabled": true, "heartbeat_seconds": 5.0, "track_keepalive_seconds": 2.5}})");
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/cameras/0/runtime_overrides",
+                            "tracker_confirm_unreachable"))
+        << dump_report(report);
+    EXPECT_TRUE(has_warning(report, "/cameras/0/runtime_overrides",
+                            "tracker_lost_before_keepalive"))
+        << dump_report(report);
+  }
+  {
+    json document = valid_config();
+    document["runtime"]["motion_gate"]["enabled"] = false;
+    document["runtime"]["motion_gate"]["track_keepalive_seconds"] = 30.0;
+    const ValidationReport report = sentinel::core::config::validate(document);
+    ASSERT_TRUE(report.ok()) << dump_report(report);
+    EXPECT_TRUE(report.warnings.empty()) << dump_report(report);
   }
 }
 
@@ -1429,7 +1478,7 @@ TEST(ConfigTest, SemanticPersistenceSamplingWarning) {
     expect_warning(document, "/cameras/0/rules/0/persistence", "persistence_under_sampled");
   }
   {
-    // Omitting persistence uses the type default {3, 2.0, 1.5} at 3 FPS -> 6 hits available.
+    // Omitting persistence uses the type default {3, 2.0, 1.5} at 6 FPS -> 12 hits available.
     json document = valid_config();
     document["cameras"][0]["rules"][0].erase("persistence");
     const ValidationReport report = sentinel::core::config::validate(document);
@@ -1439,7 +1488,7 @@ TEST(ConfigTest, SemanticPersistenceSamplingWarning) {
   {
     json document = valid_config();
     document["cameras"][0]["rules"][0]["persistence"] = parse_literal(
-        R"({"min_hits": 7, "window_seconds": 2.0, "release_seconds": 1.5})");
+        R"({"min_hits": 13, "window_seconds": 2.0, "release_seconds": 1.5})");
     expect_warning(document, "/cameras/0/rules/0/persistence", "persistence_under_sampled");
   }
 }

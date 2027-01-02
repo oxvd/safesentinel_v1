@@ -70,6 +70,8 @@ json tiny_vision_config(bool motion_gate_enabled) {
       {"inter_op_threads", 1},
       {"confidence_threshold", json{{"default", 0.35}}},
       {"min_box_width_norm", json{{"default", 0.0}}}};
+  document["runtime"]["analysis_fps"] = 3;
+  document["runtime"]["evidence_fps"] = 5;
   document["runtime"]["motion_gate"] = json{{"enabled", motion_gate_enabled}};
   document["runtime"]["tracker"] = json{{"min_hits_to_confirm", 3},
                                         {"high_score_threshold", 0.5},
@@ -319,6 +321,8 @@ TEST(SimulateVideoTest, RealDfineModelWhenPresent) {
     GTEST_SKIP() << "models/dfine_nano.onnx not present (export with tools/export_models.py)";
   }
   json document = load_example_raw();
+  document["runtime"]["analysis_fps"] = 3;
+  document["runtime"]["evidence_fps"] = 5;
   document["models"]["dfine_nano_coco_v1"]["path"] = model_path.string();
   document["models"]["dfine_nano_coco_v1"]["sha256"] = sha256_of(model_path);
   json camera = document.at("cameras").at(0);

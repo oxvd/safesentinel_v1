@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -481,3 +482,45 @@ TEST(TrackerTest, ClassSwapPenaltyDoesNotRaiseIoUThreshold) {
   EXPECT_EQ(tracks[0].hits, 2U);
 }
 
+
+TEST(TrackerTest, SixFpsKeepsIdOnFastPersonWhereThreeFpsFragments) {
+  // Same 0.1467 widths/s crossing as the demo diagnosis, person box width 8%
+  // of frame: at 3 FPS the per-step IoU (~0.24) falls below the default 0.30
+  // association gate and no track can reach 3 hits; at 6 FPS it is ~0.53.
+  constexpr float kSpeedWidthsPerSec = 0.1467F;
+  constexpr float kBoxWidth = 0.08F;
+  constexpr float kBoxHeight = 0.16F;
+  const auto run = [&](int fps) {
+    Tracker tracker(default_options(), {});
+    const int frames = fps * 4;
+    std::uint64_t confirmed_seen = 0;
+    std::uint64_t last_confirmed_id = 0;
+    for (int i = 0; i < frames; ++i) {
+      const std::int64_t now_ms =
+          static_cast<std::int64_t>(std::llround(i * 1000.0 / static_cast<double>(fps)));
+      const float cx = 0.25F + kSpeedWidthsPerSec *
+                                  (static_cast<float>(now_ms) / 1000.0F);
+      tracker.update(
+          {make_detection(0, "person", 0.9F, cx, 0.5F, kBoxWidth, kBoxHeight)}, now_ms);
+      for (const Track& track : tracker.tracks()) {
+        if (track.state == TrackState::confirmed) {
+          ++confirmed_seen;
+          if (last_confirmed_id == 0) {
+            last_confirmed_id = track.id;
+          } else if (last_confirmed_id != track.id) {
+            ADD_FAILURE() << "identity changed at " << fps << " FPS frame " << i;
+          }
+        }
+      }
+    }
+    return std::make_tuple(tracker.total_confirmed(), confirmed_seen, last_confirmed_id);
+  };
+  const auto [confirmed_3, seen_3, id_3] = run(3);
+  EXPECT_EQ(confirmed_3, 0U) << "3 FPS should fragment this trajectory";
+  EXPECT_EQ(seen_3, 0U);
+  EXPECT_EQ(id_3, 0U);
+  const auto [confirmed_6, seen_6, id_6] = run(6);
+  EXPECT_EQ(confirmed_6, 1U);
+  EXPECT_GT(seen_6, 0U);
+  EXPECT_EQ(id_6, 1U);
+}

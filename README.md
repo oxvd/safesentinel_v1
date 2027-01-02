@@ -86,7 +86,7 @@ Implemented and covered by tests:
     ImageNet normalization, NCHW/NHWC, float32, preallocated buffers).
   - Model adapters: `DfineAdapter` (NMS-free top-k outputs), `YoloV8Adapter`
     (raw head + class-agnostic NMS), `GenericNmsAdapter`; per-class confidence
-    and minimum box width thresholds, class-map filtering, letterbox undo,
+    and minimum box width/height/area thresholds, class-map filtering, resize undo,
     clamping and NaN/Inf rejection.
   - Golden fixtures: recorded D-FINE Nano output tensors plus reference-decoded
     expected detections (`tests/fixtures/golden/dfine_nano_coco_v1/`) and a tiny
@@ -633,7 +633,7 @@ shell history in production environments.
 ## Vision Pipeline and Benchmark
 
 Libraries: `sentinel::geom` (minimal polygon primitives), `sentinel::vision`
-(letterbox preprocessing, D-FINE/YOLOv8/generic-NMS adapters, ONNX Runtime
+(stretch/letterbox preprocessing, D-FINE/YOLOv8/generic-NMS adapters, ONNX Runtime
 model + backend, motion gate, privacy masks, inference scheduler) and
 `sentinel::track` (Kalman, Hungarian assignment, tracker). Unit and golden
 tests run in CI; tests requiring the real D-FINE model skip automatically when
@@ -642,7 +642,7 @@ it; SHA-256 is verified before load).
 
 Selection and tuning come from the site config: `runtime.analysis_fps`,
 `runtime.motion_gate`, `runtime.inference` (`model_id`, thresholds, minimum box
-widths, op threads), `runtime.tracker`, camera `zones` / `privacy_masks`, and
+width/height/area, op threads), `runtime.tracker`, camera `zones` / `privacy_masks`, and
 per-camera `runtime_overrides`.
 
 Reference benchmark harness:
