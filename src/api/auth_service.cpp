@@ -97,17 +97,27 @@ AuthService::AuthService(store::AuthRepo& repo, Options options)
     setup_token_ = options_.setup_token_override;
   } else {
     const auto random = core::crypto::random_hex(32);
-    setup_token_ = random ? random.value()
-                          : std::to_string(now_ms());
+    if (random) {
+      setup_token_ = random.value();
+    } else {
+      setup_token_.clear();
+      random_ready_ = false;
+    }
   }
   if (!options_.csrf_secret.empty()) {
     csrf_secret_ = options_.csrf_secret;
   } else {
     const auto random = core::crypto::random_hex(32);
-    csrf_secret_ = random ? random.value() : std::to_string(now_ms());
+    if (random) {
+      csrf_secret_ = random.value();
+    } else {
+      csrf_secret_.clear();
+      random_ready_ = false;
+    }
   }
   options_.max_failed_logins = std::max(1, options_.max_failed_logins);
   options_.lockout_seconds = std::max(1, options_.lockout_seconds);
+  options_.max_failure_entries = std::max(1, options_.max_failure_entries);
   options_.session_idle_seconds = std::max(1, options_.session_idle_seconds);
   options_.session_absolute_seconds =
       std::max(options_.session_idle_seconds, options_.session_absolute_seconds);
@@ -117,7 +127,36 @@ AuthService::AuthService(store::AuthRepo& repo, Options options)
 std::int64_t AuthService::now_ms() const { return now_ms_(); }
 
 std::string AuthService::csrf_for_hash(std::string_view token_hash) const {
+  if (csrf_secret_.empty()) {
+    return {};
+  }
   return core::crypto::hmac_sha256_hex(csrf_secret_, token_hash);
+}
+
+void AuthService::prune_failures_locked(std::int64_t now) {
+  const std::int64_t ttl_ms = static_cast<std::int64_t>(options_.lockout_seconds) * 1000;
+  for (auto it = failures_.begin(); it != failures_.end();) {
+    const FailureState& state = it->second;
+    const bool lock_expired = state.locked_until_ms > 0 && state.locked_until_ms <= now;
+    const bool stale_unlocked =
+        state.locked_until_ms == 0 && state.last_attempt_ms > 0 &&
+        now - state.last_attempt_ms >= ttl_ms;
+    if (lock_expired || stale_unlocked) {
+      it = failures_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  const std::size_t limit = static_cast<std::size_t>(options_.max_failure_entries);
+  while (failures_.size() > limit) {
+    auto oldest = failures_.begin();
+    for (auto it = failures_.begin(); it != failures_.end(); ++it) {
+      if (it->second.last_attempt_ms < oldest->second.last_attempt_ms) {
+        oldest = it;
+      }
+    }
+    failures_.erase(oldest);
+  }
 }
 
 void AuthService::audit(std::string_view actor, std::string_view action,
@@ -174,6 +213,10 @@ Status AuthService::create_initial_admin(std::string_view setup_token, std::stri
                                          std::string_view password,
                                          std::string_view remote_addr) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!random_ready_) {
+    return Status::error(ErrorCode::internal_error,
+                         "cryptographic random generator unavailable", "auth");
+  }
   const auto admins = repo_->count_admins();
   if (!admins) {
     return Status::error(admins.error().code, admins.error().message, "auth");
@@ -210,6 +253,9 @@ Status AuthService::create_initial_admin(std::string_view setup_token, std::stri
 
 core::Result<LoginResult> AuthService::login(std::string_view username, std::string_view password,
                                              std::string_view remote_addr) {
+  if (!random_ready_) {
+    return Error{ErrorCode::internal_error, "cryptographic random generator unavailable", "auth"};
+  }
   if (username.empty() || password.empty()) {
     audit("anonymous", "auth.login_failed", json{{"reason", "empty_credentials"}}.dump(),
           remote_addr);
@@ -219,6 +265,7 @@ core::Result<LoginResult> AuthService::login(std::string_view username, std::str
   const std::string key = failure_key(username, remote_addr);
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    prune_failures_locked(now);
     auto it = failures_.find(key);
     if (it != failures_.end() && it->second.locked_until_ms > now) {
       const std::int64_t remaining = (it->second.locked_until_ms - now + 999) / 1000;
@@ -229,10 +276,6 @@ core::Result<LoginResult> AuthService::login(std::string_view username, std::str
                    "too many failed login attempts; try again in " +
                        std::to_string(remaining) + " seconds",
                    "auth"};
-    }
-    if (it != failures_.end() && it->second.locked_until_ms != 0 &&
-        it->second.locked_until_ms <= now) {
-      failures_.erase(it);
     }
   }
 
@@ -259,7 +302,9 @@ core::Result<LoginResult> AuthService::login(std::string_view username, std::str
     bool locked = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      prune_failures_locked(now);
       FailureState& state = failures_[key];
+      state.last_attempt_ms = now;
       ++state.failures;
       failures_now = state.failures;
       if (state.failures >= options_.max_failed_logins) {
@@ -267,6 +312,7 @@ core::Result<LoginResult> AuthService::login(std::string_view username, std::str
         state.failures = 0;
         locked = true;
       }
+      prune_failures_locked(now);
     }
     audit(username, "auth.login_failed",
           json{{"reason", locked ? "locked_out" : "invalid_credentials"},
@@ -418,7 +464,15 @@ Status AuthService::change_password(const AuthContext& context, std::string_view
 }
 
 bool AuthService::validate_csrf(const AuthContext& context, std::string_view candidate) const noexcept {
+  if (csrf_secret_.empty() || context.csrf_token.empty()) {
+    return false;
+  }
   return constant_time_equals(context.csrf_token, candidate);
+}
+
+std::size_t AuthService::tracked_failure_entries() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return failures_.size();
 }
 
 void AuthService::record_audit(std::string_view actor, std::string_view action,

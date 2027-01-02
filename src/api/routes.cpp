@@ -241,12 +241,16 @@ bool parse_json_object(const httplib::Request& req, httplib::Response& res, json
               "requests must use Content-Type: application/json");
     return false;
   }
-  try {
-    out = json::parse(req.body);
-  } catch (const std::exception&) {
-    set_error(res, 400, "invalid_argument", "request body is not valid JSON");
+  auto parsed = core::config::parse_json(req.body, "request body");
+  if (!parsed) {
+    const bool depth_or_size =
+        parsed.error().message.find("nesting exceeds") != std::string::npos ||
+        parsed.error().message.find("exceeds maximum size") != std::string::npos;
+    set_error(res, 400, "invalid_argument",
+              depth_or_size ? parsed.error().message : "request body is not valid JSON");
     return false;
   }
+  out = std::move(parsed.value());
   if (!out.is_object()) {
     set_error(res, 400, "invalid_argument", "request body must be a JSON object");
     return false;

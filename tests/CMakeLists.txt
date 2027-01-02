@@ -59,6 +59,10 @@ sentinel_add_unit_test(core_secrets_test
   SOURCES unit/core/secrets_test.cpp
   LIBRARIES sentinel::core
 )
+sentinel_add_unit_test(core_atomic_file_test
+  SOURCES unit/core/atomic_file_test.cpp
+  LIBRARIES sentinel::core
+)
 sentinel_add_unit_test(core_system_stats_test
   SOURCES unit/core/system_stats_test.cpp
   LIBRARIES sentinel::core

@@ -24,6 +24,12 @@ struct RuntimeOptions {
   bool http_enabled = false;
   std::string bind_address = "0.0.0.0";
   int http_port = 8080;  // 0 = ephemeral port (tests)
+  // Set when the HTTP UI is reached through TLS termination so session
+  // cookies get the Secure attribute and HSTS is emitted.
+  bool secure_cookies = false;
+  // Production mode: require SAFE_SENTINEL_MASTER_KEY instead of reading or
+  // auto-generating a local secrets.key beside secrets.enc.
+  bool require_external_master_key = false;
   std::filesystem::path web_root;  // empty = auto-detect (web/ next to exe or cwd)
 };
 

@@ -221,6 +221,32 @@ TEST(ConfigTest, JsonParseIsStrict) {
   auto good = sentinel::core::config::parse_json("{\"a\": 1}");
   ASSERT_TRUE(good.ok());
   EXPECT_EQ(good.value().at("a").get<int>(), 1);
+
+  std::string deep;
+  for (int i = 0; i < 70; ++i) {
+    deep += "{\"a\":";
+  }
+  deep += "1";
+  for (int i = 0; i < 70; ++i) {
+    deep += "}";
+  }
+  auto too_deep = sentinel::core::config::parse_json(deep, "deep.json");
+  ASSERT_FALSE(too_deep.ok());
+  EXPECT_EQ(too_deep.error().code, ErrorCode::parse_error);
+  EXPECT_EQ(too_deep.error().context, "deep.json");
+  EXPECT_NE(too_deep.error().message.find("depth"), std::string::npos);
+
+  // Brackets inside strings must not count toward nesting depth.
+  std::string braces_in_string = "{\"text\":\"";
+  braces_in_string.append(200, '[');
+  braces_in_string += "\"}";
+  auto string_only = sentinel::core::config::parse_json(braces_in_string);
+  ASSERT_TRUE(string_only.ok());
+
+  std::string oversize(sentinel::core::config::kMaxConfigBytes + 1U, ' ');
+  auto too_big = sentinel::core::config::parse_json(oversize);
+  ASSERT_FALSE(too_big.ok());
+  EXPECT_EQ(too_big.error().code, ErrorCode::validation_error);
 }
 
 TEST(ConfigTest, ParseAndValidateReportsFirstIssue) {

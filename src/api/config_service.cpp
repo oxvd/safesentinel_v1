@@ -12,18 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <cstdio>
-#endif
-
+#include "core/atomic_file.hpp"
 #include "core/config.hpp"
 #include "core/redact.hpp"
 #include "core/time.hpp"
@@ -38,65 +27,16 @@ using nlohmann::json;
 using nlohmann::ordered_json;
 
 bool read_text_file(const std::filesystem::path& path, std::string& out) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec) || ec) {
+    return false;
+  }
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     return false;
   }
   out.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
   return true;
-}
-
-Status write_text_atomic(const std::filesystem::path& final_path, std::string_view bytes,
-                         bool owner_only) {
-  std::error_code ec;
-  const std::filesystem::path parent = final_path.parent_path();
-  if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-      return Status::error(ErrorCode::io_error,
-                           "cannot create directory '" + parent.string() + "': " + ec.message(),
-                           "config_service");
-    }
-  }
-  std::filesystem::path temp_path = final_path;
-  temp_path += ".tmp";
-  {
-    std::ofstream stream(temp_path, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-      return Status::error(ErrorCode::io_error,
-                           "cannot write '" + temp_path.string() + "'", "config_service");
-    }
-    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    stream.flush();
-    if (!stream.good()) {
-      stream.close();
-      std::filesystem::remove(temp_path, ec);
-      return Status::error(ErrorCode::io_error,
-                           "cannot write '" + temp_path.string() + "'", "config_service");
-    }
-  }
-  if (owner_only) {
-    std::filesystem::permissions(temp_path,
-                                 std::filesystem::perms::owner_read |
-                                     std::filesystem::perms::owner_write,
-                                 std::filesystem::perm_options::replace, ec);
-    ec.clear();
-  }
-#ifdef _WIN32
-  if (MoveFileExW(temp_path.wstring().c_str(), final_path.wstring().c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-    std::filesystem::remove(temp_path, ec);
-    return Status::error(ErrorCode::io_error,
-                         "cannot replace '" + final_path.string() + "'", "config_service");
-  }
-#else
-  if (std::rename(temp_path.string().c_str(), final_path.string().c_str()) != 0) {
-    std::filesystem::remove(temp_path, ec);
-    return Status::error(ErrorCode::io_error,
-                         "cannot replace '" + final_path.string() + "'", "config_service");
-  }
-#endif
-  return Status::success();
 }
 
 }  // namespace
@@ -162,8 +102,8 @@ core::Result<int> ConfigService::initialize(const nlohmann::json& initial_docume
   const std::string now_utc = core::format_utc_ms(now_ms());
 
   const Status active_written =
-      write_text_atomic(options_.data_dir / "configs" / "active.json",
-                        current_redacted_.dump(2) + "\n", /*owner_only=*/false);
+      core::write_file_atomic(options_.data_dir / "configs" / "active.json",
+                              current_redacted_.dump(2) + "\n", /*owner_only=*/true);
   if (!active_written) {
     return active_written.error();
   }
@@ -174,9 +114,8 @@ core::Result<int> ConfigService::initialize(const nlohmann::json& initial_docume
   }
   if (latest.value() == 0) {
     version_ = 1;
-    const Status snapshot = write_text_atomic(history_file(version_),
-                                              current_document_.dump(2) + "\n",
-                                              /*owner_only=*/true);
+    const Status snapshot = core::write_file_atomic(
+        history_file(version_), current_document_.dump(2) + "\n", /*owner_only=*/true);
     if (!snapshot) {
       return snapshot.error();
     }
@@ -187,14 +126,24 @@ core::Result<int> ConfigService::initialize(const nlohmann::json& initial_docume
     record.source = "file";
     record.config_json = current_redacted_.dump();
     record.note = "initial configuration from file";
-    const Status inserted = repo_->insert_history(record);
-    if (!inserted) {
-      return inserted.error();
+    auto transaction = repo_->begin_transaction();
+    if (!transaction) {
+      return transaction.error();
     }
-    const Status setting =
-        repo_->set_setting("config_version", std::to_string(version_), now_utc);
-    if (!setting) {
-      return setting.error();
+    Status persist = repo_->insert_history(record);
+    if (persist) {
+      persist = repo_->set_setting("config_version", std::to_string(version_), now_utc);
+    }
+    if (persist) {
+      persist = transaction.value().commit();
+    }
+    if (!persist) {
+      if (transaction.value().active()) {
+        (void)transaction.value().rollback();
+      }
+      std::error_code ignored;
+      std::filesystem::remove(history_file(version_), ignored);
+      return persist.error();
     }
   } else {
     version_ = latest.value();
@@ -247,18 +196,18 @@ std::optional<nlohmann::json> ConfigService::draft() const {
   if (!read_text_file(options_.data_dir / "configs" / "draft.json", text) || text.empty()) {
     return std::nullopt;
   }
-  try {
-    return nlohmann::json::parse(text);
-  } catch (const std::exception&) {
+  const auto parsed = core::config::parse_json(text, "draft.json");
+  if (!parsed) {
     return std::nullopt;
   }
+  return parsed.value();
 }
 
 core::Status ConfigService::save_draft(const nlohmann::json& document) {
   std::lock_guard<std::mutex> lock(mutex_);
   const nlohmann::json restored = restore_redacted_secrets(document, current_document_);
-  return write_text_atomic(options_.data_dir / "configs" / "draft.json",
-                           restored.dump(2) + "\n", /*owner_only=*/true);
+  return core::write_file_atomic(options_.data_dir / "configs" / "draft.json",
+                                 restored.dump(2) + "\n", /*owner_only=*/true);
 }
 
 core::Status ConfigService::clear_draft() {
@@ -311,6 +260,8 @@ ConfigApplyResult ConfigService::apply_locked(const nlohmann::json& candidate,
   }
 
   const nlohmann::json previous_document = current_document_;
+  const nlohmann::json previous_redacted = current_redacted_;
+  const int previous_version = version_;
   const nlohmann::json redacted = redact_copy(restored);
   const std::string now_utc = core::format_utc_ms(now_ms());
   int latest = version_;
@@ -319,31 +270,78 @@ ConfigApplyResult ConfigService::apply_locked(const nlohmann::json& candidate,
   }
   const int new_version = latest + 1;
 
+  struct FileSnapshot {
+    std::filesystem::path path;
+    bool existed = false;
+    bool owner_only = true;
+    std::string bytes;
+  };
+  const auto capture = [](const std::filesystem::path& path, bool owner_only) {
+    FileSnapshot snapshot;
+    snapshot.path = path;
+    snapshot.owner_only = owner_only;
+    std::error_code ec;
+    snapshot.existed = std::filesystem::exists(path, ec) && !ec;
+    if (snapshot.existed) {
+      (void)read_text_file(path, snapshot.bytes);
+    }
+    return snapshot;
+  };
+  const std::filesystem::path active_path = options_.data_dir / "configs" / "active.json";
+  const std::filesystem::path snapshot_path = history_file(new_version);
+  const FileSnapshot previous_config = capture(options_.config_path, true);
+  const FileSnapshot previous_active = capture(active_path, true);
+  const FileSnapshot previous_history = capture(snapshot_path, true);
+
+  const auto restore_snapshot = [](const FileSnapshot& snapshot) {
+    std::error_code ec;
+    if (snapshot.existed) {
+      (void)core::write_file_atomic(snapshot.path, snapshot.bytes, snapshot.owner_only);
+    } else {
+      std::filesystem::remove(snapshot.path, ec);
+    }
+  };
+  const auto restore_files = [&]() {
+    restore_snapshot(previous_history);
+    restore_snapshot(previous_active);
+    restore_snapshot(previous_config);
+  };
+
   const auto fail_persist = [&](const Status& failure) {
+    restore_files();
+    current_document_ = previous_document;
+    current_redacted_ = previous_redacted;
+    version_ = previous_version;
+    std::string error_message = failure.error().message;
     if (options_.apply_fn && !previous_document.is_null()) {
-      (void)options_.apply_fn(previous_document);
+      const Status reverted = options_.apply_fn(previous_document);
+      if (!reverted) {
+        error_message += "; runtime revert failed: " + reverted.error().message;
+      }
     }
     result.ok = false;
     result.error_code = failure.error().code;
-    result.error = failure.error().message;
+    result.error = std::move(error_message);
     return result;
   };
 
-  const Status config_written =
-      write_text_atomic(options_.config_path, restored.dump(2) + "\n", /*owner_only=*/false);
-  if (!config_written) {
-    return fail_persist(config_written);
+  auto transaction = repo_->begin_transaction();
+  if (!transaction) {
+    return fail_persist(Status::error(transaction.error().code, transaction.error().message,
+                                      transaction.error().context));
   }
-  const Status active_written = write_text_atomic(options_.data_dir / "configs" / "active.json",
-                                                  redacted.dump(2) + "\n",
-                                                  /*owner_only=*/false);
-  if (!active_written) {
-    return fail_persist(active_written);
+  Status failure = Status::success();
+  if (failure) {
+    failure = core::write_file_atomic(options_.config_path, restored.dump(2) + "\n",
+                                      /*owner_only=*/true);
   }
-  const Status snapshot_written =
-      write_text_atomic(history_file(new_version), restored.dump(2) + "\n", /*owner_only=*/true);
-  if (!snapshot_written) {
-    return fail_persist(snapshot_written);
+  if (failure) {
+    failure = core::write_file_atomic(active_path, redacted.dump(2) + "\n",
+                                      /*owner_only=*/true);
+  }
+  if (failure) {
+    failure = core::write_file_atomic(snapshot_path, restored.dump(2) + "\n",
+                                      /*owner_only=*/true);
   }
 
   store::ConfigVersionRecord record;
@@ -355,16 +353,20 @@ ConfigApplyResult ConfigService::apply_locked(const nlohmann::json& candidate,
   if (!note.empty()) {
     record.note = std::string(note);
   }
-  const Status inserted = repo_->insert_history(record);
-  if (!inserted) {
-    std::error_code ignored;
-    std::filesystem::remove(history_file(new_version), ignored);
-    return fail_persist(inserted);
+  if (failure) {
+    failure = repo_->insert_history(record);
   }
-  const Status setting =
-      repo_->set_setting("config_version", std::to_string(new_version), now_utc);
-  if (!setting) {
-    return fail_persist(setting);
+  if (failure) {
+    failure = repo_->set_setting("config_version", std::to_string(new_version), now_utc);
+  }
+  if (failure) {
+    failure = transaction.value().commit();
+  }
+  if (!failure) {
+    if (transaction.value().active()) {
+      (void)transaction.value().rollback();
+    }
+    return fail_persist(failure);
   }
 
   current_document_ = restored;
@@ -389,10 +391,9 @@ ConfigApplyResult ConfigService::rollback(int target_version, std::string_view a
   // history payload (secrets are restored from the current config).
   std::string text;
   if (read_text_file(history_file(target_version), text) && !text.empty()) {
-    try {
-      target_document = nlohmann::json::parse(text);
-    } catch (const std::exception&) {
-      target_document.reset();
+    const auto parsed = core::config::parse_json(text, "history snapshot");
+    if (parsed) {
+      target_document = parsed.value();
     }
   }
   if (!target_document.has_value()) {
@@ -407,13 +408,14 @@ ConfigApplyResult ConfigService::rollback(int target_version, std::string_view a
       result.error = "configuration version " + std::to_string(target_version) + " not found";
       return result;
     }
-    try {
-      target_document = nlohmann::json::parse(record.value()->config_json);
-    } catch (const std::exception& error) {
+    const auto parsed = core::config::parse_json(record.value()->config_json, "stored configuration");
+    if (!parsed) {
       result.error_code = ErrorCode::parse_error;
-      result.error = std::string("stored configuration is not valid JSON: ") + error.what();
+      result.error = std::string("stored configuration is not valid JSON: ") +
+                     parsed.error().message;
       return result;
     }
+    target_document = parsed.value();
   }
   return apply_locked(*target_document, actor, "rollback",
                       "rollback to version " + std::to_string(target_version));

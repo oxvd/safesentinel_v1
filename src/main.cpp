@@ -1,3 +1,4 @@
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -13,6 +14,22 @@
 #include "app/runtime.hpp"
 #include "core/env.hpp"
 #include "core/version.hpp"
+
+namespace {
+
+bool env_flag_enabled(const char* name) {
+  const auto value = sentinel::core::read_env(name);
+  if (!value || value->empty()) {
+    return false;
+  }
+  std::string lowered = *value;
+  for (char& ch : lowered) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   try {
@@ -60,6 +77,14 @@ int main(int argc, char** argv) {
         runtime_options.http_enabled = true;
         runtime_options.bind_address = options.bind_address;
         runtime_options.http_port = options.port;
+        runtime_options.secure_cookies = options.secure_cookies;
+        if (env_flag_enabled("SAFE_SENTINEL_SECURE_COOKIES")) {
+          runtime_options.secure_cookies = true;
+        }
+        runtime_options.require_external_master_key = options.require_external_master_key;
+        if (env_flag_enabled("SAFE_SENTINEL_REQUIRE_EXTERNAL_MASTER_KEY")) {
+          runtime_options.require_external_master_key = true;
+        }
         if (const auto env_bind = sentinel::core::read_env("SAFE_SENTINEL_BIND_ADDR");
             env_bind && !env_bind->empty()) {
           runtime_options.bind_address = *env_bind;

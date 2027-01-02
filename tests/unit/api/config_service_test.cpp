@@ -14,6 +14,10 @@
 #include <system_error>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include "core/config.hpp"
@@ -305,6 +309,14 @@ TEST_F(ConfigServiceTest, ApplyIncrementsVersionPersistsAndHotReloads) {
   const std::string config_text = read_text(config_path_);
   EXPECT_NE(config_text.find("New Site Name"), std::string::npos);
   EXPECT_NE(config_text.find("super-secret-value"), std::string::npos);
+#ifndef _WIN32
+  struct stat config_stat {};
+  ASSERT_EQ(::stat(config_path_.c_str(), &config_stat), 0);
+  EXPECT_EQ(static_cast<unsigned>(config_stat.st_mode) & 0777U, 0600U);
+  struct stat active_stat {};
+  ASSERT_EQ(::stat((data_dir_ / "configs" / "active.json").c_str(), &active_stat), 0);
+  EXPECT_EQ(static_cast<unsigned>(active_stat.st_mode) & 0777U, 0600U);
+#endif
   const std::string active_text = read_text(data_dir_ / "configs" / "active.json");
   EXPECT_NE(active_text.find("New Site Name"), std::string::npos);
   EXPECT_EQ(active_text.find("super-secret-value"), std::string::npos);
@@ -367,6 +379,44 @@ TEST_F(ConfigServiceTest, RollbackReappliesPriorVersionAsNewVersion) {
             "super-secret-value");
   EXPECT_EQ(applied_documents->back()["alert_channels"]["webhook_erp"]["secret"],
             "super-secret-value");
+}
+
+TEST_F(ConfigServiceTest, PersistenceFailureRestoresFilesRuntimeAndDatabase) {
+  initialize_service();
+  const std::string active_before = read_text(data_dir_ / "configs" / "active.json");
+  json candidate = service_->effective_redacted();
+  candidate["site"]["name"] = "Should Not Persist";
+
+  // Make the version snapshot write fail: v2.json exists as a directory, so
+  // the final rename onto it fails after config.json and active.json were
+  // written.
+  const std::filesystem::path blocked_snapshot =
+      data_dir_ / "configs" / "history" / "v2.json";
+  ASSERT_TRUE(std::filesystem::create_directories(blocked_snapshot));
+
+  const ConfigApplyResult failed = service_->apply(candidate, "alice", "ui");
+  EXPECT_FALSE(failed.ok);
+  EXPECT_EQ(failed.error_code, ErrorCode::io_error);
+  EXPECT_EQ(service_->version(), 1);
+  EXPECT_EQ(service_->effective_document()["site"]["name"], "North Logistics Yard");
+  EXPECT_FALSE(std::filesystem::exists(config_path_));
+  EXPECT_EQ(read_text(data_dir_ / "configs" / "active.json"), active_before);
+  EXPECT_EQ(service_->history(10).value().size(), 1U);
+  EXPECT_EQ(repo_->get_setting("config_version").value(), "1");
+  // Runtime hot reload was applied then reverted to the previous document.
+  ASSERT_EQ(applied_documents->size(), 2U);
+  EXPECT_EQ(applied_documents->front()["site"]["name"], "Should Not Persist");
+  EXPECT_EQ(applied_documents->back()["site"]["name"], "North Logistics Yard");
+
+  std::filesystem::remove(blocked_snapshot);
+  const ConfigApplyResult retried = service_->apply(candidate, "alice", "ui");
+  ASSERT_TRUE(retried.ok) << retried.error;
+  EXPECT_EQ(retried.version, 2);
+  EXPECT_EQ(service_->version(), 2);
+  EXPECT_NE(read_text(config_path_).find("Should Not Persist"), std::string::npos);
+  EXPECT_NE(read_text(data_dir_ / "configs" / "active.json").find("Should Not Persist"),
+            std::string::npos);
+  EXPECT_TRUE(std::filesystem::exists(data_dir_ / "configs" / "history" / "v2.json"));
 }
 
 TEST_F(ConfigServiceTest, ImportAppliesWithImportSource) {

@@ -118,6 +118,84 @@ TEST(SecretStoreTest, AcceptsHexAndBase64MasterKeyOverrides) {
   EXPECT_EQ(invalid.error().code, ErrorCode::invalid_argument);
 }
 
+TEST(SecretStoreTest, ExternalOnlyModeRequiresMasterKeyOverride) {
+  TempDir dir("secrets_external");
+  sentinel::core::SecretStoreOptions options;
+  options.allow_key_file = false;
+
+  auto missing = SecretStore::open(dir.path(), {}, options);
+  ASSERT_FALSE(missing.ok());
+  EXPECT_EQ(missing.error().code, ErrorCode::invalid_argument);
+  EXPECT_NE(missing.error().message.find("master key required"), std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(dir.path() / "secrets.key"));
+
+  const std::string zero_key(64, '0');
+  auto opened = SecretStore::open(dir.path(), zero_key, options);
+  ASSERT_TRUE(opened.ok()) << opened.error().describe();
+  EXPECT_FALSE(opened.value().key_file_used());
+  EXPECT_FALSE(opened.value().key_generated());
+  ASSERT_TRUE(opened.value().set("API_KEY", "value-1").ok());
+  EXPECT_FALSE(std::filesystem::exists(dir.path() / "secrets.key"));
+
+  auto reopened = SecretStore::open(dir.path(), zero_key, options);
+  ASSERT_TRUE(reopened.ok()) << reopened.error().describe();
+  EXPECT_EQ(reopened.value().get("API_KEY").value(), "value-1");
+}
+
+TEST(SecretStoreTest, ReportsGeneratedAndExistingKeyFile) {
+  TempDir dir("secrets_key_flags");
+  auto generated = SecretStore::open(dir.path());
+  ASSERT_TRUE(generated.ok()) << generated.error().describe();
+  EXPECT_TRUE(generated.value().key_generated());
+  EXPECT_TRUE(generated.value().key_file_used());
+  ASSERT_TRUE(generated.value().set("API_KEY", "value-1").ok());
+
+  auto reopened = SecretStore::open(dir.path());
+  ASSERT_TRUE(reopened.ok()) << reopened.error().describe();
+  EXPECT_FALSE(reopened.value().key_generated());
+  EXPECT_TRUE(reopened.value().key_file_used());
+
+  auto override_key = SecretStore::open(dir.path(), std::string(64, 'a'));
+  // The stored secrets were encrypted with the generated key, so a different
+  // key cannot decrypt; opening a fresh directory with an override reports
+  // no key-file use.
+  EXPECT_FALSE(override_key.ok());
+  TempDir other("secrets_key_override_flags");
+  auto fresh = SecretStore::open(other.path(), std::string(64, 'a'));
+  ASSERT_TRUE(fresh.ok()) << fresh.error().describe();
+  EXPECT_FALSE(fresh.value().key_generated());
+  EXPECT_FALSE(fresh.value().key_file_used());
+}
+
+#ifndef _WIN32
+TEST(SecretStoreTest, RejectsInsecureKeyFilePermissions) {
+  TempDir dir("secrets_insecure_key");
+  const std::filesystem::path key_file = dir.path() / "secrets.key";
+  {
+    std::ofstream stream(key_file, std::ios::binary | std::ios::trunc);
+    stream << std::string(64, 'a') << "\n";
+  }
+  std::filesystem::permissions(key_file,
+                               std::filesystem::perms::owner_all |
+                                   std::filesystem::perms::group_read |
+                                   std::filesystem::perms::others_read,
+                               std::filesystem::perm_options::replace);
+  auto rejected = SecretStore::open(dir.path());
+  ASSERT_FALSE(rejected.ok());
+  EXPECT_EQ(rejected.error().code, ErrorCode::io_error);
+  EXPECT_NE(rejected.error().message.find("insecure permissions"), std::string::npos);
+  EXPECT_NE(rejected.error().message.find("chmod 600"), std::string::npos);
+
+  std::filesystem::permissions(key_file,
+                               std::filesystem::perms::owner_read |
+                                   std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::replace);
+  auto accepted = SecretStore::open(dir.path());
+  ASSERT_TRUE(accepted.ok()) << accepted.error().describe();
+  EXPECT_TRUE(accepted.value().key_file_used());
+}
+#endif
+
 TEST(SecretStoreTest, RejectsTamperedOrMalformedFiles) {
   TempDir dir("secrets_tamper");
   auto created = SecretStore::open(dir.path());

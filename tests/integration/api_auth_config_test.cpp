@@ -61,6 +61,7 @@ class ApiServerTest : public ::testing::Test {
     options.http_enabled = true;
     options.bind_address = "127.0.0.1";
     options.http_port = 0;
+    options.secure_cookies = secure_cookies_;
     options.web_root = api_test::repo_web_root();
     runtime_ = std::make_unique<Runtime>(std::move(options));
     std::string error;
@@ -88,6 +89,7 @@ class ApiServerTest : public ::testing::Test {
   std::unique_ptr<api_test::MockWebhook> webhook_;
   std::unique_ptr<Runtime> runtime_;
   int port_ = 0;
+  bool secure_cookies_ = false;
 };
 
 TEST_F(ApiServerTest, HealthSecurityHeadersSetupAndLoginFlow) {
@@ -187,6 +189,31 @@ TEST_F(ApiServerTest, HealthSecurityHeadersSetupAndLoginFlow) {
   EXPECT_EQ(admin.get("/api/auth/me").status, 401);
 }
 
+TEST_F(ApiServerTest, SecureCookiesAndHstsWhenConfigured) {
+  if (runtime_) {
+    runtime_->stop();
+    runtime_.reset();
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(data_dir_, ec);
+  api_test::seed_database(data_dir_);
+  secure_cookies_ = true;
+  start_runtime();
+
+  HttpSession admin = make_session();
+  const Reply setup = admin.setup(kSetupToken, "admin", kAdminPassword);
+  ASSERT_EQ(setup.status, 201) << setup.body;
+  const Reply login = admin.login("admin", kAdminPassword);
+  ASSERT_EQ(login.status, 200) << login.body;
+  for (const std::string& cookie : login.all_headers("Set-Cookie")) {
+    EXPECT_NE(cookie.find("; Secure"), std::string::npos) << cookie;
+  }
+  const Reply health = admin.get("/api/health", /*use_auth=*/false);
+  ASSERT_EQ(health.status, 200) << health.body;
+  EXPECT_NE(health.header("Strict-Transport-Security").find("max-age="),
+            std::string::npos);
+}
+
 TEST_F(ApiServerTest, EnforcesCsrfJsonContentTypeAndPayloadLimits) {
   HttpSession admin = make_session();
   create_admin_and_login(admin);
@@ -203,6 +230,22 @@ TEST_F(ApiServerTest, EnforcesCsrfJsonContentTypeAndPayloadLimits) {
   const Reply malformed = admin.request("POST", "/api/users", "{not-json", "application/json");
   ASSERT_EQ(malformed.status, 400);
   EXPECT_EQ(malformed.json_body().at("error").at("code"), "invalid_argument");
+
+  // Deeply nested JSON is rejected before parsing (unauthenticated login route).
+  std::string deep_body;
+  for (int i = 0; i < 70; ++i) {
+    deep_body += "{\"a\":";
+  }
+  deep_body += "1";
+  for (int i = 0; i < 70; ++i) {
+    deep_body += "}";
+  }
+  const Reply too_deep = admin.request("POST", "/api/auth/login", deep_body, "application/json",
+                                       false, false);
+  ASSERT_EQ(too_deep.status, 400);
+  EXPECT_EQ(too_deep.json_body().at("error").at("code"), "invalid_argument");
+  EXPECT_NE(too_deep.json_body().at("error").at("message").get<std::string>().find("nesting"),
+            std::string::npos);
 
   // Missing and wrong CSRF tokens.
   const std::string valid_body =

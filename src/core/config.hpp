@@ -15,6 +15,9 @@ namespace sentinel::core::config {
 // Upper bound for a site configuration document read from disk.
 inline constexpr std::size_t kMaxConfigBytes = 2U * 1024U * 1024U;
 
+// Maximum object/array nesting accepted by parse_json (and HTTP JSON bodies).
+inline constexpr std::size_t kMaxJsonDepth = 64U;
+
 // Draft-07 JSON Schema text embedded at build time from
 // configs/schemas/site-config.schema.json.
 std::string_view builtin_schema_text();

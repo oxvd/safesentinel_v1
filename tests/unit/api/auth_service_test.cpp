@@ -239,6 +239,29 @@ TEST_F(AuthServiceTest, LoginLockoutSessionsExpiryAndCsrf) {
   EXPECT_EQ(service_->logout("", "alice").error().code, ErrorCode::unauthorized);
 }
 
+TEST_F(AuthServiceTest, LockoutMapIsPrunedAndBounded) {
+  create_admin();
+  EXPECT_EQ(service_->login("ghost1", "wrong-password-1", "10.0.0.1").error().code,
+            ErrorCode::unauthorized);
+  EXPECT_EQ(service_->tracked_failure_entries(), 1U);
+  advance_ms(61'000);
+  EXPECT_EQ(service_->login("ghost2", "wrong-password-1", "10.0.0.1").error().code,
+            ErrorCode::unauthorized);
+  // ghost1's stale failure state was pruned; only ghost2 remains.
+  EXPECT_EQ(service_->tracked_failure_entries(), 1U);
+
+  AuthService::Options bounded_options = options();
+  bounded_options.max_failure_entries = 3;
+  AuthService bounded(*repo_, bounded_options);
+  for (int i = 0; i < 8; ++i) {
+    EXPECT_EQ(bounded.login("ghost_bounded_" + std::to_string(i), "wrong-password-1", "10.0.0.2")
+                  .error()
+                  .code,
+              ErrorCode::unauthorized);
+  }
+  EXPECT_LE(bounded.tracked_failure_entries(), 3U);
+}
+
 TEST_F(AuthServiceTest, CapsConcurrentSessionsPerUserByRevokingOldest) {
   create_admin();
   const auto first = service_->login("alice", "alice-password-1", "10.0.0.1");

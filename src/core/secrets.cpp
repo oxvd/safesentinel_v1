@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -13,19 +14,12 @@
 
 #include <nlohmann/json.hpp>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <cstdio>
-#endif
-
+#include "core/atomic_file.hpp"
 #include "core/redact.hpp"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace sentinel::core {
 namespace {
@@ -33,6 +27,12 @@ namespace {
 using nlohmann::json;
 
 constexpr std::size_t kKeyBytes = crypto::AesGcmKey::kSize;
+
+std::string to_octal(unsigned value) {
+  char buffer[16];
+  std::snprintf(buffer, sizeof(buffer), "%o", value);
+  return buffer;
+}
 
 Result<std::vector<std::uint8_t>> decode_base64(std::string_view text) {
   const auto value_of = [](char ch) -> int {
@@ -118,63 +118,11 @@ bool read_text_file(const std::filesystem::path& path, std::string& out) {
   return true;
 }
 
-Status write_text_atomic(const std::filesystem::path& final_path, std::string_view bytes,
-                         bool owner_only) {
-  std::error_code ec;
-  const std::filesystem::path parent = final_path.parent_path();
-  if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-      return Status::error(ErrorCode::io_error,
-                           "cannot create directory '" + parent.string() + "': " + ec.message(),
-                           "secrets");
-    }
-  }
-  std::filesystem::path temp_path = final_path;
-  temp_path += ".tmp";
-  {
-    std::ofstream stream(temp_path, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-      return Status::error(ErrorCode::io_error,
-                           "cannot open '" + temp_path.string() + "' for writing", "secrets");
-    }
-    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    stream.flush();
-    if (!stream.good()) {
-      stream.close();
-      std::filesystem::remove(temp_path, ec);
-      return Status::error(ErrorCode::io_error, "cannot write '" + temp_path.string() + "'",
-                           "secrets");
-    }
-  }
-  if (owner_only) {
-    std::filesystem::permissions(temp_path,
-                                 std::filesystem::perms::owner_read |
-                                     std::filesystem::perms::owner_write,
-                                 std::filesystem::perm_options::replace, ec);
-    ec.clear();
-  }
-#ifdef _WIN32
-  if (MoveFileExW(temp_path.wstring().c_str(), final_path.wstring().c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-    std::filesystem::remove(temp_path, ec);
-    return Status::error(ErrorCode::io_error, "cannot replace '" + final_path.string() + "'",
-                         "secrets");
-  }
-#else
-  if (std::rename(temp_path.string().c_str(), final_path.string().c_str()) != 0) {
-    std::filesystem::remove(temp_path, ec);
-    return Status::error(ErrorCode::io_error, "cannot replace '" + final_path.string() + "'",
-                         "secrets");
-  }
-#endif
-  return Status::success();
-}
-
 }  // namespace
 
 Result<SecretStore> SecretStore::open(const std::filesystem::path& data_dir,
-                                      const std::string& master_key_override) {
+                                      const std::string& master_key_override,
+                                      const SecretStoreOptions& options) {
   const Status sodium = crypto::ensure_initialized();
   if (!sodium) {
     return sodium.error();
@@ -184,6 +132,12 @@ Result<SecretStore> SecretStore::open(const std::filesystem::path& data_dir,
 
   std::string key_text = master_key_override;
   if (key_text.empty()) {
+    if (!options.allow_key_file) {
+      return Error{ErrorCode::invalid_argument,
+                   "master key required: set SAFE_SENTINEL_MASTER_KEY "
+                   "(key file generation is disabled)",
+                   "secrets"};
+    }
     const std::filesystem::path key_file = data_dir / "secrets.key";
     std::error_code key_ec;
     const bool key_exists = std::filesystem::exists(key_file, key_ec);
@@ -196,19 +150,36 @@ Result<SecretStore> SecretStore::open(const std::filesystem::path& data_dir,
         return Error{ErrorCode::io_error, "secrets.key is not a readable regular file",
                      "secrets"};
       }
+#ifndef _WIN32
+      struct stat key_stat {};
+      if (::stat(key_file.c_str(), &key_stat) != 0) {
+        return Error{ErrorCode::io_error, "cannot inspect secrets.key permissions", "secrets"};
+      }
+      const unsigned mode = static_cast<unsigned>(key_stat.st_mode) & 0777U;
+      if ((mode & 0077U) != 0U) {
+        return Error{ErrorCode::io_error,
+                     "secrets.key has insecure permissions (mode 0" + to_octal(mode) +
+                         "); restrict it to 0600 (chmod 600)",
+                     "secrets"};
+      }
+#endif
       if (!read_text_file(key_file, key_text)) {
         return Error{ErrorCode::io_error, "cannot read secrets.key", "secrets"};
       }
+      store.key_file_used_ = true;
     } else {
       const auto generated = crypto::random_hex(kKeyBytes);
       if (!generated) {
         return generated.error();
       }
       key_text = generated.value();
-      const Status written = write_text_atomic(key_file, key_text + "\n", /*owner_only=*/true);
+      const Status written =
+          write_file_atomic(key_file, key_text + "\n", /*owner_only=*/true);
       if (!written) {
         return written.error();
       }
+      store.key_file_used_ = true;
+      store.key_generated_ = true;
     }
   }
   const auto key_bytes = parse_master_key(key_text);
@@ -356,7 +327,7 @@ Status SecretStore::persist() const {
                          {"ciphertext", crypto::to_hex(encrypted.value().ciphertext)}};
   }
   document["entries"] = std::move(entries);
-  return write_text_atomic(file_path_, document.dump(2) + "\n", /*owner_only=*/true);
+  return write_file_atomic(file_path_, document.dump(2) + "\n", /*owner_only=*/true);
 }
 
 }  // namespace sentinel::core

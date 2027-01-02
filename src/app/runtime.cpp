@@ -754,11 +754,23 @@ bool Runtime::start(std::string& error, int& exit_code) {
   {
     const std::string master_key =
         s.options.env_lookup ? s.options.env_lookup("SAFE_SENTINEL_MASTER_KEY") : std::string{};
-    auto secrets = core::SecretStore::open(s.options.data_dir, master_key);
+    core::SecretStoreOptions secret_options;
+    secret_options.allow_key_file = !s.options.require_external_master_key;
+    auto secrets = core::SecretStore::open(s.options.data_dir, master_key, secret_options);
     if (!secrets) {
       s.fail_start(error, exit_code, kExitStartupFailed,
                    "cannot initialize secret store: " + secrets.error().describe());
       return false;
+    }
+    if (secrets.value().key_file_used() && s.logger != nullptr) {
+      s.logger->warn("secrets",
+                     secrets.value().key_generated()
+                         ? "generated local master key file secrets.key beside secrets.enc; "
+                           "back it up and restrict access, or supply SAFE_SENTINEL_MASTER_KEY"
+                         : "using local master key file secrets.key beside secrets.enc; prefer "
+                           "SAFE_SENTINEL_MASTER_KEY or an OS keystore/TPM in production",
+                     {{"key_file", "secrets.key"},
+                      {"generated", secrets.value().key_generated()}});
     }
     s.secret_store = std::make_unique<core::SecretStore>(std::move(secrets.value()));
   }
@@ -977,10 +989,19 @@ bool Runtime::start(std::string& error, int& exit_code) {
     context.now_utc_ms = [] { return core::utc_now_ms(); };
     context.mono_now_ms = [] { return core::mono_now_ms(); };
     context.started_mono_ms = core::mono_now_ms();
+    context.secure_cookies = s.options.secure_cookies;
     api::HttpServerOptions http_options;
     http_options.bind_address = s.options.bind_address;
     http_options.port = s.options.http_port;
     s.api_server = std::make_unique<api::ApiServer>(std::move(context), http_options);
+    const std::string bind = s.options.bind_address;
+    const bool loopback_bind =
+        bind == "127.0.0.1" || bind == "localhost" || bind == "::1";
+    if (!s.options.secure_cookies && !loopback_bind && s.logger != nullptr) {
+      s.logger->warn("api", "plaintext HTTP bound to non-loopback address",
+                     {{"bind", bind},
+                      {"detail", "terminate TLS at a reverse proxy and enable --secure-cookies"}});
+    }
     std::string http_error;
     const core::Status http_started = s.api_server->start(http_error);
     if (!http_started) {

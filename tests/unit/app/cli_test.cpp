@@ -205,6 +205,19 @@ TEST(CliTest, ParsesDesktopShellOptions) {
   expect_usage_error({"--attach", "http://host name"}, "for --attach");
   expect_usage_error({"--attach"}, "option '--attach' requires a value");
   expect_usage_error({"--kiosk=1"}, "unknown option '--kiosk'");
+  {
+    const auto parsed =
+        sentinel::app::parse_cli({"--secure-cookies", "--bind", "127.0.0.1"});
+    ASSERT_TRUE(parsed.ok()) << parsed.error().describe();
+    EXPECT_TRUE(parsed.value().secure_cookies);
+    EXPECT_EQ(parsed.value().bind_address, "127.0.0.1");
+  }
+  {
+    const auto parsed = sentinel::app::parse_cli({"--require-external-master-key"});
+    ASSERT_TRUE(parsed.ok()) << parsed.error().describe();
+    EXPECT_TRUE(parsed.value().require_external_master_key);
+    EXPECT_FALSE(parsed.value().secure_cookies);
+  }
 }
 
 TEST(CliTest, RejectsUnknownAndPositionalArguments) {
@@ -245,7 +258,8 @@ TEST(CliTest, RejectsConflictingActions) {
 TEST(CliTest, UsageTextCoversLockedFlagsAndExitCodes) {
   const std::string_view usage = sentinel::app::usage_text();
   for (const std::string_view flag :
-       {"--config", "--data-dir", "--port", "--validate-config", "--simulate-video",
+       {"--config", "--data-dir", "--port", "--secure-cookies",
+        "--require-external-master-key", "--validate-config", "--simulate-video",
         "--diagnostics", "--attach", "--kiosk", "--version", "--help"}) {
     EXPECT_NE(usage.find(flag), std::string_view::npos) << flag;
   }

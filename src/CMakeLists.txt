@@ -12,6 +12,7 @@ add_library(sentinel_core STATIC
   core/logging.cpp
   core/env.cpp
   core/config.cpp
+  core/atomic_file.cpp
   core/secrets.cpp
   core/system_stats.cpp
 )
@@ -30,7 +31,7 @@ target_link_libraries(sentinel_core
     nlohmann_json_schema_validator::validator
 )
 if(WIN32)
-  target_link_libraries(sentinel_core PRIVATE psapi)
+  target_link_libraries(sentinel_core PRIVATE psapi advapi32)
 endif()
 sentinel_apply_strict_warnings(sentinel_core)
 sentinel_apply_sanitizers(sentinel_core)

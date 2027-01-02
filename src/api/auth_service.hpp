@@ -58,6 +58,7 @@ class AuthService {
     std::string csrf_secret;
     int max_failed_logins = 5;
     int lockout_seconds = 300;
+    int max_failure_entries = 1024;
     int session_idle_seconds = 8 * 3600;
     int session_absolute_seconds = 24 * 3600;
     int max_sessions_per_user = 10;
@@ -92,6 +93,10 @@ class AuthService {
   [[nodiscard]] bool validate_csrf(const AuthContext& context,
                                    std::string_view candidate) const noexcept;
 
+  // Number of username|remote-address failure/lockout entries currently
+  // retained (bounded by Options::max_failure_entries).
+  [[nodiscard]] std::size_t tracked_failure_entries() const;
+
   // --- Admin user management ----------------------------------------------
   core::Result<std::vector<store::UserRecord>> list_users() const;
   core::Result<AuthUser> create_user(std::string_view username, std::string_view password,
@@ -116,8 +121,10 @@ class AuthService {
   struct FailureState {
     int failures = 0;
     std::int64_t locked_until_ms = 0;
+    std::int64_t last_attempt_ms = 0;
   };
 
+  void prune_failures_locked(std::int64_t now);
   std::int64_t now_ms() const;
   std::string csrf_for_hash(std::string_view token_hash) const;
   void audit(std::string_view actor, std::string_view action, std::string_view detail_json,
@@ -129,6 +136,7 @@ class AuthService {
   std::string setup_token_;
   std::string csrf_secret_;
   std::string dummy_hash_;
+  bool random_ready_ = true;
   std::function<std::int64_t()> now_ms_;
   mutable std::mutex mutex_;
   std::map<std::string, FailureState> failures_;

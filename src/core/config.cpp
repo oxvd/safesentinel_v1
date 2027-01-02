@@ -752,6 +752,38 @@ nlohmann::ordered_json report_to_json(const ValidationReport& report) {
 }
 
 Result<nlohmann::json> parse_json(std::string_view json_text, std::string_view source_label) {
+  if (json_text.size() > kMaxConfigBytes) {
+    return Error{ErrorCode::validation_error,
+                 "JSON input exceeds maximum size of " + std::to_string(kMaxConfigBytes) + " bytes",
+                 std::string(source_label)};
+  }
+  bool in_string = false;
+  bool escaped = false;
+  std::size_t depth = 0;
+  for (const char ch : json_text) {
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      in_string = true;
+    } else if (ch == '{' || ch == '[') {
+      ++depth;
+      if (depth > kMaxJsonDepth) {
+        return Error{ErrorCode::parse_error,
+                     "JSON nesting exceeds maximum depth of " + std::to_string(kMaxJsonDepth),
+                     std::string(source_label)};
+      }
+    } else if ((ch == '}' || ch == ']') && depth > 0) {
+      --depth;
+    }
+  }
   try {
     nlohmann::json document = nlohmann::json::parse(json_text.begin(), json_text.end());
     return document;

@@ -38,6 +38,11 @@ class ConfigRepo {
   Status set_setting(std::string_view key, std::string_view value_json,
                      std::string_view updated_at_utc) const;
 
+  // Starts a connection-wide BEGIN IMMEDIATE transaction so callers can
+  // atomically combine history/settings writes with external persistence
+  // (e.g. config apply holding the transaction across atomic file writes).
+  Result<Database::Transaction> begin_transaction() const;
+
  private:
   Database* db_;
 };

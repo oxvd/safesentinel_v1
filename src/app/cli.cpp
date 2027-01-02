@@ -94,6 +94,16 @@ core::Result<CliOptions> parse_cli(const std::vector<std::string>& args) {
       other_option = true;
       continue;
     }
+    if (arg == "--secure-cookies") {
+      options.secure_cookies = true;
+      other_option = true;
+      continue;
+    }
+    if (arg == "--require-external-master-key") {
+      options.require_external_master_key = true;
+      other_option = true;
+      continue;
+    }
     if (arg.empty() || arg[0] != '-') {
       return usage_error("unexpected positional argument '" + arg + "'");
     }
@@ -213,6 +223,8 @@ std::string_view usage_text() noexcept {
          "  --data-dir <path>          Data directory for DB, logs and clips (default: data)\n"
          "  --port <port>              HTTP UI port, 1-65535 (default: 8080)\n"
          "  --bind <address>           HTTP UI bind address (default: 0.0.0.0; use 127.0.0.1 for local only)\n"
+         "  --secure-cookies           Mark session cookies Secure and send HSTS (use behind TLS termination)\n"
+         "  --require-external-master-key  Require SAFE_SENTINEL_MASTER_KEY (never generate/read secrets.key)\n"
          "  --validate-config <path>   Validate a site configuration, print a JSON report and exit\n"
          "  --simulate-video <path>    Decode and sample a recorded video, print a JSON summary and exit\n"
          "  --diagnostics              Produce a redacted diagnostics bundle\n"

@@ -142,6 +142,13 @@ Result<std::optional<std::string>> ConfigRepo::get_setting(std::string_view key)
   return std::optional<std::string>{statement.value().column_text(0)};
 }
 
+Result<Database::Transaction> ConfigRepo::begin_transaction() const {
+  if (db_ == nullptr) {
+    return Error{ErrorCode::db_error, "database is not available", "config_repo"};
+  }
+  return db_->begin_transaction();
+}
+
 Status ConfigRepo::set_setting(std::string_view key, std::string_view value_json,
                                std::string_view updated_at_utc) const {
   if (!db_->is_open()) {

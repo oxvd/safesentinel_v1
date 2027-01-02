@@ -127,6 +127,9 @@ struct ApiServer::Impl {
       res.set_header("X-Permitted-Cross-Domain-Policies", "none");
       res.set_header("Cross-Origin-Opener-Policy", "same-origin");
       res.set_header("Cross-Origin-Resource-Policy", "same-origin");
+      if (context.secure_cookies) {
+        res.set_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+      }
       const bool is_api = req.path == "/api" || req.path.rfind("/api/", 0) == 0;
       if (is_api && res.get_header_value("Cache-Control").empty()) {
         res.set_header("Cache-Control", "no-store");

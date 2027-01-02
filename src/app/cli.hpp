@@ -39,6 +39,9 @@ struct CliOptions {
   bool data_explicit = false;
   std::uint16_t port = 8080;
   std::string bind_address = "0.0.0.0";  // HTTP UI bind address (--bind)
+  bool secure_cookies = false;  // --secure-cookies (behind TLS termination)
+  // --require-external-master-key: disable secrets.key generation/reading.
+  bool require_external_master_key = false;
   std::filesystem::path config_to_validate;  // validate_config only
   std::filesystem::path video_path;          // simulate_video only
   // Desktop shell (safe-sentinel-desktop) options. The headless engine rejects
