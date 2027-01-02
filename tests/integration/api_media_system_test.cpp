@@ -717,6 +717,7 @@ TEST_F(ApiMediaSystemTest, LogTailScanAndDiagnosticsInputsAreBounded) {
   const Reply logs = admin.get("/api/system/logs?limit=1&level=error");
   ASSERT_EQ(logs.status, 200) << logs.body;
   ASSERT_EQ(logs.json_body().at("lines").size(), 1U);
+  EXPECT_EQ(logs.json_body().at("count"), 1);
   EXPECT_EQ(logs.json_body().at("lines")[0].at("message"), "tail-marker");
 
   // A huge model manifest is capped in the diagnostics bundle.

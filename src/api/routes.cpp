@@ -2641,9 +2641,10 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
     for (auto& record : selected) {
       records.push_back(std::move(record));
     }
+    const std::size_t record_count = records.size();
     set_json(res, 200, json{{"lines", std::move(records)},
                             {"file", "logs/sentinel.log"},
-                            {"count", records.size()}});
+                            {"count", record_count}});
   });
 
   server.Get("/api/system/diagnostics",
