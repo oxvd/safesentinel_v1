@@ -102,11 +102,18 @@ Additional rules:
   validation arrive in Phase 4/7. Phase 0 ships no clip encoder.
 - **Phase 4 status:** the FFmpeg libav implementation is in
   `src/evidence/ffmpeg_clip_encoder.cpp` (`FfmpegClipEncoder`): JPEG frames are
-  converted with libswscale, encoded with `libopenh264` (H.264 yuv420p, MP4
-  with `movflags=+faststart`), then `mpeg4` (MP4) and `mjpeg` (AVI, YUVJ420P)
+  converted with libswscale, encoded with `libopenh264` (H.264 Main/CABAC
+  yuv420p, MP4 with `movflags=+faststart`, tuned bitrate/profile/rate-control
+  in `OpenH264Tuning`), then `mpeg4` (MP4) and `mjpeg` (AVI, YUVJ420P)
   fallbacks. Startup probes candidates in this order (`clip_encoder_available`,
   `create_available_clip_encoders`); `EvidenceService` records the selected
   chain, retries once across it, writes `<final>.tmp` and finalizes atomically.
   Unit tests decode the generated MP4/AVI files with libavformat/libavcodec
-  and check `moov` precedes `mdat`; the five-player manual playback matrix and
-  the OpenH264 legal review remain open gates before GA.
+  and check `moov` precedes `mdat`. Both Windows and Linux x64 now link the
+  pinned BtbN LGPL FFmpeg shared build that embeds OpenH264 (`libx264` is
+  absent); Linux bundles the same `libav*`/`libsw*` shared objects instead of
+  using distro FFmpeg. Benchmark results and tuning rationale are in
+  `docs/evidence-clip-codec-benchmark.md`. Chrome HTML5 playback was verified
+  headlessly and libav full-decode tests pass; the remaining manual
+  Safari/Edge/Firefox/VLC/Windows Media Player matrix and the OpenH264 legal
+  review remain open gates before GA.

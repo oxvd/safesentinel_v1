@@ -31,7 +31,8 @@ system `libsodium` development package.
 | Component | Version | License | Copyright / notice | License text |
 |---|---|---|---|---|
 | OpenCV (core, imgproc, imgcodecs; built statically from source) | 4.14.0 | Apache-2.0 | Copyright (C) 2000-2025 OpenCV Foundation, Intel, Willow Garage, NVIDIA, AMD, Itseez, and contributors | `licenses/opencv.txt`, `licenses/opencv_COPYRIGHT.txt` |
-| FFmpeg libav: libavformat, libavcodec, libavutil, libswscale (+ runtime libswresample) | 8.1.4 (BtbN `autobuild-2026-12-20-12-53`, `ffmpeg-n8.1.4-43-gfc652537fd`) | LGPL-2.1+ (LGPL-only build, dynamic link) | FFmpeg developers; the pinned archive ships the LGPL-3.0 text | `licenses/ffmpeg_lgpl.txt` |
+| FFmpeg libav: libavformat, libavcodec, libavutil, libswscale (+ runtime libswresample) | 8.1.4 (BtbN `autobuild-2026-12-20-12-53`, `ffmpeg-n8.1.4-43-gfc652537fd`, `lgpl-shared`) | LGPL-2.1+ / LGPL-3.0+ (`--enable-version3` LGPL-only build, dynamic link) | FFmpeg developers; the pinned archive ships the LGPL-3.0 text | `licenses/ffmpeg_lgpl.txt` |
+| OpenH264 (embedded in the pinned FFmpeg `libavcodec`; no separate runtime DLL on Windows) | pinned source commit `d6f1960cdd746f6dc2702d90a4162d483b932782` (2.7.0 line, 2026-12-16) | BSD-2-Clause (binary distribution terms and H.264 patent licensing require legal review) | Copyright (c) 2013, Cisco Systems | `licenses/openh264.txt` |
 
 - OpenCV is fetched from the pinned 4.14.0 tarball and built statically with
   `BUILD_LIST=core,imgproc,imgcodecs`; optional third-party components (CUDA,
@@ -54,17 +55,24 @@ system `libsodium` development package.
     both MinGW and MSVC import libraries come from the same archive. The
     runtime copies `avformat-62.dll`, `avcodec-62.dll`, `avutil-60.dll`,
     `swscale-9.dll`, and `swresample-6.dll` next to the executables.
-  - Linux: distro packages `libavformat-dev`, `libavcodec-dev`,
-    `libavutil-dev`, `libswscale-dev` (shared libraries).
-  - The build never enables `--enable-gpl` or `--enable-nonfree`. Packaging
-    must ship the license text, the exact corresponding FFmpeg source offer,
-    and the relinkable shared libraries. The `avdevice`/`avfilter` DLLs and
-    the `ffmpeg`/`ffplay`/`ffprobe` CLI binaries from the Windows archive are
-    not part of the runtime set and must not be shipped.
-  - The pinned FFmpeg build includes the OpenH264 encoder (`libopenh264`);
-    OpenH264 is BSD-2-Clause, but binary distribution terms and H.264 patent
-    licensing require legal review before GA. If it is not cleared, the
-    ADR-002 fallback order (`mpeg4` in MP4, `mjpeg` in AVI) becomes the
+  - Linux x64: the same pinned BtbN `ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-shared`
+    archive (SHA-256 `c84ace28d3d46f5c3f59e0530b43e47c1c49feb013cb2db66ec762cac8ba82d9`)
+    is fetched by CMake; the five `libav*`/`libsw*` shared libraries are
+    bundled in `/opt/safe-sentinel/lib` and loaded dynamically via
+    `LD_LIBRARY_PATH`. Release builds no longer use distro FFmpeg packages
+    (Ubuntu's FFmpeg is a GPL build with libx264 and without libopenh264).
+  - The build never enables `--enable-gpl` or `--enable-nonfree` and the clip
+    encoder chain no longer contains libx264. Packaging must ship the license
+    text, the exact corresponding FFmpeg source offer, and the relinkable
+    shared libraries. The `avdevice`/`avfilter` libraries and the
+    `ffmpeg`/`ffplay`/`ffprobe` CLI binaries from the archive are not part of
+    the runtime set and must not be shipped.
+  - Both pinned BtbN builds compile OpenH264 (pinned commit
+    `d6f1960cdd746f6dc2702d90a4162d483b932782`) into `libavcodec`, so
+    `ffmpeg -encoders` exposes `libopenh264` and not `libx264`. OpenH264 source
+    is BSD-2-Clause; self-built binary distribution terms and H.264 patent
+    licensing are legal-review items. If OpenH264 is not cleared for shipping,
+    the ADR-002 fallback order (`mpeg4` in MP4, `mjpeg` in AVI) becomes the
     shipping default without interface changes.
 - See `docs/adr/ADR-001-media-isolation.md` for the process boundary and
   `docs/adr/ADR-002-clip-codec-licensing.md` for the codec licensing boundary.
@@ -166,11 +174,16 @@ variable or the encrypted secret store.
   browser, and downloads are saved to the user's Downloads folder with
   sanitized, collision-free file names.
 
-## Planned runtime components (later phases; not linked yet)
+## OpenH264 legal note (runtime dependency; legal clearance pending)
 
-| Component | License | Obligation / notes |
-|---|---|---|
-| OpenH264 | BSD-2-Clause (binary distribution terms and H.264 patent licensing require legal review) | Primary H.264 clip encoder candidate behind `ClipEncoder`, provided in Phase 4 through the FFmpeg `libopenh264` wrapper; pending legal clearance. If not cleared, ship the native `mpeg4`/`mjpeg` fallbacks. See `docs/adr/ADR-002-clip-codec-licensing.md`. |
+OpenH264 is now linked as the primary clip encoder (`libopenh264` wrapper in
+the pinned LGPL FFmpeg build). Its source is BSD-2-Clause, and the license text
+is shipped in `licenses/openh264.txt`. H.264 patent licensing and Cisco binary
+distribution terms (especially for self-built binaries versus Cisco-provided
+binaries) require legal confirmation before GA. If not cleared, the ADR-002
+fallback order (`mpeg4` in MP4, `mjpeg` in AVI) becomes the shipping default
+without interface changes. See `docs/adr/ADR-002-clip-codec-licensing.md` and
+`docs/evidence-clip-codec-benchmark.md`.
 
 Note: timezone rules come from the C++20 chrono tz database supplied by the
 platform runtime (MSVC / libstdc++ tzdata); no timezone library or tzdata
@@ -197,10 +210,11 @@ clip frames. FFmpeg libav headers are included by `sentinel-media-child`
    relinkable shared libraries), OpenH264 binary/H.264 patent terms, and the
    selected clip codec.
 3. Verify no GPL/AGPL binaries or model weights appear in installers.
-4. Confirm the shipped Windows FFmpeg DLL set is exactly the five libav/
-   libswscale/libswresample DLLs and that the FFmpeg source offer points at
-   the pinned BtbN build revision (the same DLLs serve the decode child and
-   the main-process clip encoder).
+4. Confirm the shipped FFmpeg runtime set is exactly the five shared
+   libraries (Windows DLLs / Linux `.so` files for avformat, avcodec, avutil,
+   swscale, swresample) and that the FFmpeg source offer points at the pinned
+   BtbN build revisions (the same libraries serve the decode child and the
+   main-process clip encoder, including embedded OpenH264).
 5. Ship `onnxruntime.dll` together with the Microsoft Visual C++ runtime
    (`VCRUNTIME140*.dll`, `MSVCP140*.dll`) or an installer prerequisite /
    redistributable package; ship `libonnxruntime.so.1.32.0` on Linux.

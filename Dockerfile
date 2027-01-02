@@ -4,9 +4,8 @@
 FROM ubuntu:24.04 AS builder
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates cmake ninja-build g++ git curl pkg-config \
-      libsodium-dev libcurl4-openssl-dev ffmpeg \
-      libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+      ca-certificates cmake ninja-build g++ git curl pkg-config xz-utils \
+      libsodium-dev libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
@@ -16,7 +15,7 @@ RUN cmake --preset linux-release -DSENTINEL_BUILD_TESTS=OFF -DSENTINEL_BUILD_DES
 FROM ubuntu:24.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl ffmpeg libsodium23 libgomp1 \
+      ca-certificates curl libsodium23 libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin safe-sentinel \
     && mkdir -p /opt/safe-sentinel/bin /opt/safe-sentinel/lib /opt/safe-sentinel/web \
@@ -27,6 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /src/build/linux-release/bin/safe-sentinel /opt/safe-sentinel/bin/
 COPY --from=builder /src/build/linux-release/bin/sentinel-media-child /opt/safe-sentinel/bin/
 COPY --from=builder /src/build/linux-release/_deps/onnxruntime_prebuilt-src/lib/libonnxruntime.so* /opt/safe-sentinel/lib/
+COPY --from=builder /src/build/linux-release/_deps/ffmpeg_prebuilt-src/lib/libavformat.so* /opt/safe-sentinel/lib/
+COPY --from=builder /src/build/linux-release/_deps/ffmpeg_prebuilt-src/lib/libavcodec.so* /opt/safe-sentinel/lib/
+COPY --from=builder /src/build/linux-release/_deps/ffmpeg_prebuilt-src/lib/libavutil.so* /opt/safe-sentinel/lib/
+COPY --from=builder /src/build/linux-release/_deps/ffmpeg_prebuilt-src/lib/libswscale.so* /opt/safe-sentinel/lib/
+COPY --from=builder /src/build/linux-release/_deps/ffmpeg_prebuilt-src/lib/libswresample.so* /opt/safe-sentinel/lib/
 COPY web/ /opt/safe-sentinel/web/
 COPY licenses/ /opt/safe-sentinel/licenses/
 COPY models/manifest.json /opt/safe-sentinel/models/

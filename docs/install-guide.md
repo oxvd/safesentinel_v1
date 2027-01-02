@@ -12,9 +12,10 @@ CycloneDX SBOM (`dist/sbom.cdx.json`).
   `models/manifest.json`) is not committed to the repository. Place it in the
   package's `models/` directory and verify its SHA-256 before starting. Startup
   refuses to run if the model is missing or the hash mismatches.
-- **Linux runtime packages:** `libsodium23` (or newer), libcurl, FFmpeg shared
-  libs (`libavformat`/`libavcodec`/`libavutil`/`libswscale`), `libgomp1`.
-  `libonnxruntime.so.1.32.0` is bundled in `/opt/safe-sentinel/lib`.
+- **Linux runtime packages:** `libsodium23` (or newer), libcurl, `libgomp1`.
+  The pinned LGPL FFmpeg shared libraries (avformat/avcodec/avutil/swscale/
+  swresample, with OpenH264 embedded) and `libonnxruntime.so.1.32.0` are
+  bundled in `/opt/safe-sentinel/lib`; no distro FFmpeg package is required.
   The optional desktop app additionally needs GTK 3 and WebKit2GTK 4.1 runtime
   libraries (`libgtk-3-0t64` / `libgtk-3-0`, `libwebkit2gtk-4.1-0`); the `.deb`
   lists them under `Recommends`, so headless servers do not need them.

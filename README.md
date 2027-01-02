@@ -418,15 +418,17 @@ Not yet implemented:
 ## Prerequisites
 
 - CMake 3.25+, Ninja, and a C++20 compiler (GCC 12+, Clang 16+, or MSVC 2022).
-- Linux: `libsodium-dev`, `libcurl4-openssl-dev`, FFmpeg libav development
-  packages, and (for the desktop shell) `pkg-config`, `libgtk-3-dev` and
-  `libwebkit2gtk-4.1-dev`:
-  `sudo apt-get install -y libsodium-dev libcurl4-openssl-dev pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswscale-dev`.
+- Linux: `libsodium-dev`, `libcurl4-openssl-dev`, `xz-utils`, and (for the
+  desktop shell) `pkg-config`, `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`:
+  `sudo apt-get install -y libsodium-dev libcurl4-openssl-dev pkg-config xz-utils libgtk-3-dev libwebkit2gtk-4.1-dev`.
+  The pinned LGPL FFmpeg shared build (with OpenH264 embedded) is fetched and
+  bundled automatically; system FFmpeg development packages are not required.
   Pass `-DSENTINEL_BUILD_DESKTOP=OFF` to skip the desktop target on headless
   build hosts (the Docker builder does this).
-  Windows: no extra install. libsodium 1.0.22, OpenCV 4.14.0, the LGPL FFmpeg
-  shared archive and ONNX Runtime 1.32.0 CPU are fetched automatically
-  (ONNX Runtime is downloaded and hash-verified on Linux too). Running
+  Windows/Linux x64: no system FFmpeg install. libsodium (Linux package or
+  pinned Windows archive), OpenCV 4.14.0, the LGPL FFmpeg shared archive
+  (including OpenH264; Linux and Windows hashes pinned separately) and ONNX
+  Runtime 1.32.0 CPU are fetched automatically. Running
   `safe-sentinel-desktop.exe` on Windows additionally needs the Microsoft Edge
   WebView2 Runtime (Evergreen, not bundled; present by default on Windows 11
   and current Windows 10).
@@ -452,9 +454,8 @@ ctest --preset windows-mingw-debug --output-on-failure
 Linux (CI):
 
 ```bash
-sudo apt-get install -y libsodium-dev ninja-build pkg-config \
-  libgtk-3-dev libwebkit2gtk-4.1-dev ffmpeg \
-  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev
+sudo apt-get install -y libsodium-dev ninja-build pkg-config xz-utils \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libcurl4-openssl-dev
 cmake --preset linux-release
 cmake --build --preset linux-release
 ctest --preset linux-release --output-on-failure

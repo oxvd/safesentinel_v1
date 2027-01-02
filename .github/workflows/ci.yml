@@ -59,9 +59,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsodium-dev ninja-build ffmpeg \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev \
-            libgtk-3-dev libwebkit2gtk-4.1-dev
+          sudo apt-get install -y pkg-config libsodium-dev ninja-build xz-utils \
+            libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Configure
         run: cmake --preset linux-release
       - name: Build
@@ -109,9 +108,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsodium-dev ninja-build ffmpeg \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev \
-            libgtk-3-dev libwebkit2gtk-4.1-dev
+          sudo apt-get install -y pkg-config libsodium-dev ninja-build xz-utils \
+            libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
       - name: Build

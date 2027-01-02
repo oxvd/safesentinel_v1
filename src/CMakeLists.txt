@@ -175,6 +175,7 @@ target_link_libraries(sentinel-media-child
     FFmpeg::avcodec
     FFmpeg::avutil
     FFmpeg::swscale
+    FFmpeg::swresample
 )
 sentinel_apply_strict_warnings(sentinel-media-child)
 sentinel_apply_sanitizers(sentinel-media-child)
@@ -229,6 +230,7 @@ target_link_libraries(sentinel_evidence
     FFmpeg::avcodec
     FFmpeg::avutil
     FFmpeg::swscale
+    FFmpeg::swresample
 )
 sentinel_apply_strict_warnings(sentinel_evidence)
 sentinel_apply_sanitizers(sentinel_evidence)

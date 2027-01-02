@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -32,9 +34,8 @@ namespace {
 using core::ErrorCode;
 using core::Status;
 
-constexpr std::array<ClipCodecCandidate, 4> kCandidates{{
+constexpr std::array<ClipCodecCandidate, 3> kCandidates{{
     {ClipCodec::openh264, "libopenh264", "mp4", ".mp4", 0},
-    {ClipCodec::x264, "libx264", "mp4", ".mp4", 0},
     {ClipCodec::mpeg4, "mpeg4", "mp4", ".mp4", 3},
     {ClipCodec::mjpeg, "mjpeg", "avi", ".avi", 2},
 }};
@@ -90,8 +91,59 @@ AVPixelFormat encoder_pixel_format(ClipCodec codec) {
   return codec == ClipCodec::mjpeg ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
 }
 
-void configure_encoder(AVCodecContext* context, const ClipCodecCandidate& candidate, int width,
-                       int height, int fps, bool global_header) {
+Status configure_openh264_tuning(AVCodecContext* context, int width, int height, int fps,
+                                 const OpenH264Tuning& tuning) {
+  const auto one_of = [](const std::string& value,
+                         std::initializer_list<const char*> allowed) {
+    for (const char* candidate : allowed) {
+      if (value == candidate) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!std::isfinite(tuning.bits_per_pixel) || !(tuning.bits_per_pixel > 0.0) ||
+      tuning.min_bitrate_bps <= 0 || tuning.max_bitrate_bps < tuning.min_bitrate_bps ||
+      tuning.gop_seconds < 1 || tuning.gop_seconds > 30 ||
+      !one_of(tuning.profile, {"constrained_baseline", "main", "high"}) ||
+      !one_of(tuning.coder, {"cabac", "cavlc"}) ||
+      !one_of(tuning.rc_mode, {"quality", "bitrate", "buffer", "timestamp"})) {
+    return Status::error(ErrorCode::invalid_argument, "invalid OpenH264 tuning parameters",
+                         "evidence");
+  }
+  const double pixel_rate = static_cast<double>(width) * static_cast<double>(height) *
+                            static_cast<double>(fps);
+  const double target = std::clamp(pixel_rate * tuning.bits_per_pixel,
+                                   static_cast<double>(tuning.min_bitrate_bps),
+                                   static_cast<double>(tuning.max_bitrate_bps));
+  context->bit_rate = static_cast<std::int64_t>(std::llround(target));
+  context->gop_size = std::clamp(fps * tuning.gop_seconds, 1, 300);
+  const auto set_opt = [context](const char* name, const std::string& value) -> Status {
+    if (context->priv_data == nullptr) {
+      return Status::error(ErrorCode::invalid_argument,
+                           "OpenH264 encoder has no private options context", "evidence");
+    }
+    const int result = av_opt_set(context->priv_data, name, value.c_str(), 0);
+    if (result < 0) {
+      return av_status(ErrorCode::invalid_argument,
+                       std::string("cannot apply OpenH264 option '") + name + "'", result);
+    }
+    return Status::success();
+  };
+  const Status profile = set_opt("profile", tuning.profile);
+  if (!profile) return profile;
+  const Status coder = set_opt("coder", tuning.coder);
+  if (!coder) return coder;
+  const Status rc_mode = set_opt("rc_mode", tuning.rc_mode);
+  if (!rc_mode) return rc_mode;
+  const Status skip = set_opt("allow_skip_frames", tuning.allow_skip_frames ? "1" : "0");
+  if (!skip) return skip;
+  return set_opt("loopfilter", tuning.loop_filter ? "1" : "0");
+}
+
+Status configure_encoder(AVCodecContext* context, const ClipCodecCandidate& candidate, int width,
+                         int height, int fps, bool global_header,
+                         const OpenH264Tuning& openh264_tuning) {
   context->width = width;
   context->height = height;
   context->pix_fmt = encoder_pixel_format(candidate.codec);
@@ -103,17 +155,19 @@ void configure_encoder(AVCodecContext* context, const ClipCodecCandidate& candid
   if (global_header) {
     context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   }
-  if (candidate.codec == ClipCodec::x264) {
-    (void)av_opt_set(context->priv_data, "preset", "veryfast", 0);
-    (void)av_opt_set(context->priv_data, "tune", "zerolatency", 0);
+  if (candidate.codec != ClipCodec::mjpeg) {
+    // sws_getContext(BGR24 -> YUV420P) uses BT.601 limited-range conversion;
+    // signal that explicitly in SPS/container so players decode colours
+    // consistently instead of guessing (matches old libx264 clip metadata).
+    context->color_range = AVCOL_RANGE_MPEG;
+    context->colorspace = AVCOL_SPC_BT470BG;
   }
-  if (candidate.codec == ClipCodec::openh264 || candidate.codec == ClipCodec::x264) {
-    const std::int64_t pixel_rate = static_cast<std::int64_t>(width) * height * fps;
-    context->bit_rate = std::clamp<std::int64_t>(pixel_rate / 8, 400000, 4000000);
-  } else {
-    context->flags |= AV_CODEC_FLAG_QSCALE;
-    context->global_quality = FF_QP2LAMBDA * candidate.qscale;
+  if (candidate.codec == ClipCodec::openh264) {
+    return configure_openh264_tuning(context, width, height, fps, openh264_tuning);
   }
+  context->flags |= AV_CODEC_FLAG_QSCALE;
+  context->global_quality = FF_QP2LAMBDA * candidate.qscale;
+  return Status::success();
 }
 
 Status drain_encoder(AVCodecContext* context, AVFormatContext* format, int stream_index,
@@ -154,6 +208,7 @@ std::filesystem::path normalize_output_path(const std::filesystem::path& path,
 
 Status encode_clip(const ClipCodecCandidate& candidate, const ClipEncodeRequest& request,
                    const std::filesystem::path& temp_path,
+                   const OpenH264Tuning& openh264_tuning,
                    const std::atomic<bool>* cancel_requested) {
   if (cancel_requested != nullptr && cancel_requested->load()) {
     return Status::error(ErrorCode::cancelled, "clip encode cancelled", "evidence");
@@ -196,7 +251,11 @@ Status encode_clip(const ClipCodecCandidate& candidate, const ClipEncodeRequest&
                          "cannot allocate encoder context for '" + encoder_name + "'", "evidence");
   }
   const bool global_header = (format->oformat->flags & AVFMT_GLOBALHEADER) != 0;
-  configure_encoder(codec.get(), candidate, width, height, request.fps, global_header);
+  const Status configured = configure_encoder(codec.get(), candidate, width, height, request.fps,
+                                              global_header, openh264_tuning);
+  if (!configured) {
+    return configured;
+  }
   result = avcodec_open2(codec.get(), encoder, nullptr);
   if (result < 0) {
     return av_status(ErrorCode::internal_error,
@@ -254,6 +313,15 @@ Status encode_clip(const ClipCodecCandidate& candidate, const ClipEncodeRequest&
   if (!scaler) {
     return Status::error(ErrorCode::internal_error, "cannot create clip color converter",
                          "evidence");
+  }
+  {
+    // Pin BT.601 coefficients and range conversion explicitly: BGR24 is full
+    // range; H.264/MPEG-4 output is limited range (tv) matching the metadata
+    // we signal; MJPEG/YUVJ420P keeps full range.
+    const int* coefficients = sws_getCoefficients(SWS_CS_ITU601);
+    const int destination_range = candidate.codec == ClipCodec::mjpeg ? 1 : 0;
+    (void)sws_setColorspaceDetails(scaler.get(), coefficients, /*srcRange=*/1, coefficients,
+                                   destination_range, 0, 1 << 16, 1 << 16);
   }
 
   for (std::size_t index = 0; index < request.frames.size(); ++index) {
@@ -328,17 +396,16 @@ const ClipCodecCandidate& clip_codec_candidate(ClipCodec codec) noexcept {
   switch (codec) {
     case ClipCodec::openh264:
       return kCandidates[0];
-    case ClipCodec::x264:
-      return kCandidates[1];
     case ClipCodec::mpeg4:
-      return kCandidates[2];
+      return kCandidates[1];
     case ClipCodec::mjpeg:
-      return kCandidates[3];
+      return kCandidates[2];
   }
-  return kCandidates[2];
+  return kCandidates[1];
 }
 
-bool clip_encoder_available(ClipCodec codec) {
+bool clip_encoder_available(ClipCodec codec, const OpenH264Tuning& tuning) {
+  av_log_set_level(AV_LOG_ERROR);
   const ClipCodecCandidate& candidate = clip_codec_candidate(codec);
   const std::string container(candidate.container);
   const AVOutputFormat* output_format = av_guess_format(container.c_str(), nullptr, nullptr);
@@ -354,12 +421,15 @@ bool clip_encoder_available(ClipCodec codec) {
   if (!context) {
     return false;
   }
-  configure_encoder(context.get(), candidate, 160, 120, 5,
-                    (output_format->flags & AVFMT_GLOBALHEADER) != 0);
+  if (!configure_encoder(context.get(), candidate, 160, 120, 5,
+                         (output_format->flags & AVFMT_GLOBALHEADER) != 0, tuning)) {
+    return false;
+  }
   return avcodec_open2(context.get(), encoder, nullptr) == 0;
 }
 
-FfmpegClipEncoder::FfmpegClipEncoder(ClipCodec codec) : codec_(codec) {
+FfmpegClipEncoder::FfmpegClipEncoder(ClipCodec codec, OpenH264Tuning openh264_tuning)
+    : codec_(codec), openh264_tuning_(std::move(openh264_tuning)) {
   av_log_set_level(AV_LOG_ERROR);
 }
 
@@ -407,7 +477,8 @@ core::Result<std::filesystem::path> FfmpegClipEncoder::encode(
   }
 
   cancel_requested_.store(false);
-  const Status encoded = encode_clip(candidate, request, temp_path, &cancel_requested_);
+  const Status encoded =
+      encode_clip(candidate, request, temp_path, openh264_tuning_, &cancel_requested_);
   if (!encoded) {
     std::error_code ignored;
     std::filesystem::remove(temp_path, ignored);

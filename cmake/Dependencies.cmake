@@ -304,7 +304,36 @@ if(WIN32)
     COMMENT "Copying FFmpeg LGPL runtime DLLs"
     VERBATIM
   )
+elseif(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  # Linux x64: use the same pinned BtbN LGPL shared build as Windows. Unlike
+  # distro FFmpeg packages (Ubuntu builds with --enable-gpl/--enable-libx264 and
+  # without libopenh264), this archive is LGPL-only and includes OpenH264
+  # statically inside libavcodec (verified: ffmpeg -encoders reports libx264
+  # absent and libopenh264 present). The five libav/sw* shared objects are
+  # bundled in packages and loaded dynamically (no static LGPL linking).
+  FetchContent_Declare(ffmpeg_prebuilt
+    URL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-20-12-53/ffmpeg-n8.1.4-43-gfc652537fd-linux64-lgpl-shared-8.1.tar.xz
+    URL_HASH SHA256=c84ace28d3d46f5c3f59e0530b43e47c1c49feb013cb2db66ec762cac8ba82d9
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(ffmpeg_prebuilt)
+  foreach(_name IN ITEMS avformat avcodec avutil swscale swresample)
+    add_library(FFmpeg::${_name} SHARED IMPORTED GLOBAL)
+    set_target_properties(FFmpeg::${_name} PROPERTIES
+      IMPORTED_LOCATION "${ffmpeg_prebuilt_SOURCE_DIR}/lib/lib${_name}.so"
+      INTERFACE_INCLUDE_DIRECTORIES "${ffmpeg_prebuilt_SOURCE_DIR}/include"
+      SYSTEM TRUE
+    )
+  endforeach()
+  # libavcodec.so has an indirect DT_NEEDED on libswresample.so; keep the
+  # direct dependency from being dropped by --as-needed so executable RUNPATH
+  # resolves it without relying on transitive DT_RUNPATH behavior.
+  set_property(TARGET FFmpeg::swresample APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS "-Wl,--no-as-needed")
 else()
+  # Other POSIX (macOS/BSD dev builds): system FFmpeg. Release builds for
+  # Linux/Windows never take this path; OpenH264 availability is still required
+  # by the clip encoder tests/probe at runtime.
   find_path(FFMPEG_INCLUDE_DIR NAMES libavformat/avformat.h)
   find_library(FFMPEG_AVFORMAT_LIBRARY NAMES avformat)
   find_library(FFMPEG_AVCODEC_LIBRARY NAMES avcodec)

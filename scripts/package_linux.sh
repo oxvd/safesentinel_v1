@@ -54,6 +54,19 @@ fi
 cp -a "$(dirname "$ONNX_LIB")"/libonnxruntime.so* "$PKG/lib/"
 chmod 0644 "$PKG/lib"/libonnxruntime.so* 2>/dev/null || true
 
+FFMPEG_LIB="$BUILD_DIR/_deps/ffmpeg_prebuilt-src/lib"
+if [ ! -d "$FFMPEG_LIB" ]; then
+  echo "cannot find pinned LGPL FFmpeg libs under $FFMPEG_LIB" >&2
+  exit 1
+fi
+for lib in libavformat libavcodec libavutil libswscale libswresample; do
+  if ! ls "$FFMPEG_LIB/$lib".so* >/dev/null 2>&1; then
+    echo "missing FFmpeg runtime library $lib.so* in $FFMPEG_LIB" >&2
+    exit 1
+  fi
+  cp -a "$FFMPEG_LIB/$lib".so* "$PKG/lib/"
+done
+
 cp -a "$ROOT/web/." "$PKG/web/"
 cp -a "$ROOT/licenses/." "$PKG/licenses/"
 cp "$ROOT/models/manifest.json" "$PKG/models/manifest.json"
@@ -133,7 +146,7 @@ cp "$ROOT/packaging/linux/prerm" "$DEB_ROOT/DEBIAN/prerm"
 cp "$ROOT/packaging/linux/postrm" "$DEB_ROOT/DEBIAN/postrm"
 chmod 0755 "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/prerm" "$DEB_ROOT/DEBIAN/postrm"
 SIZE_KB="$(du -skc "$DEB_ROOT/opt" "$DEB_ROOT/etc" "$DEB_ROOT/usr" "$DEB_ROOT/lib" "$DEB_ROOT/var" | tail -n1 | awk '{print $1}')"
-DEPENDS="libc6, libstdc++6, libsodium23 | libsodium26, libcurl4t64 | libcurl4, libgomp1, libavformat61 | libavformat60 | libavformat59, libavcodec61 | libavcodec60 | libavcodec59, libavutil59 | libavutil58 | libavutil57, libswscale8 | libswscale7 | libswscale6"
+DEPENDS="libc6, libstdc++6, libsodium23 | libsodium26, libcurl4t64 | libcurl4, libgomp1"
 cat > "$DEB_ROOT/DEBIAN/control" <<CONTROL
 Package: safe-sentinel
 Version: $VERSION

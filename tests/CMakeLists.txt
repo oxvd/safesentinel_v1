@@ -441,6 +441,13 @@ target_link_libraries(sentinel-rig-probe PRIVATE sentinel::media)
 sentinel_apply_strict_warnings(sentinel-rig-probe)
 sentinel_apply_sanitizers(sentinel-rig-probe)
 
+# Evidence clip encoder benchmark harness (manual, not run in CI).
+add_executable(sentinel-clip-bench tools/clip_encoder_bench.cpp)
+set_target_properties(sentinel-clip-bench PROPERTIES OUTPUT_NAME "sentinel-clip-bench")
+target_link_libraries(sentinel-clip-bench PRIVATE sentinel::evidence)
+sentinel_apply_strict_warnings(sentinel-clip-bench)
+sentinel_apply_sanitizers(sentinel-clip-bench)
+
 # Phase 2 reference vision benchmark harness (manual, not run in CI).
 add_executable(sentinel-vision-bench tools/vision_bench.cpp)
 set_target_properties(sentinel-vision-bench PROPERTIES OUTPUT_NAME "sentinel-vision-bench")

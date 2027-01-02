@@ -52,7 +52,7 @@ Example clip encoder fallback probe:
 
 ```cpp
 auto encoders = sentinel::evidence::create_available_clip_encoders();
-// Windows dev build: libopenh264, mpeg4, mjpeg; Linux CI: mpeg4, mjpeg.
+// Linux and Windows release builds: libopenh264, mpeg4, mjpeg (in that order).
 ```
 
 ## Alert outbox and channels
