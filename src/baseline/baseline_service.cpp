@@ -629,6 +629,15 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
     if (meta.last_drift_date.has_value() && *meta.last_drift_date == today) {
       continue;
     }
+    const GroupKey group_key{meta.camera_id, meta.zone_id, meta.class_name, meta.zone_hash};
+    const bool group_has_unflushed_state =
+        dirty_buckets_.find(group_key) != dirty_buckets_.end() ||
+        dirty_meta_.find(group_key) != dirty_meta_.end();
+    if (group_has_unflushed_state) {
+      log_warn(options_.logger, "skipping baseline drift with unflushed group state",
+               {{"camera_id", meta.camera_id}, {"zone_id", meta.zone_id}});
+      continue;
+    }
     const BaselineCameraConfig* camera = find_camera_locked(meta.camera_id);
     const BaselineConfig config = camera != nullptr ? camera->config : options_.config;
     if (!config.enabled) {
@@ -696,6 +705,7 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
       row.updated_at_utc = core::format_utc_ms(now_utc_ms);
       updated.push_back(std::move(row));
     }
+    auto group_it = groups_.find(group_key);
     if (!updated.empty()) {
       const core::Status saved = repo_->upsert_stats_batch(updated);
       if (!saved) {
@@ -704,6 +714,11 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
                   {"zone_id", meta.zone_id},
                   {"detail", saved.error().describe()}});
         continue;
+      }
+      if (group_it != groups_.end()) {
+        for (const BaselineStatsRow& row : updated) {
+          group_it->second.buckets[{row.key.dow_local, row.key.hour_local}] = row;
+        }
       }
     }
     BaselineMetaRow updated_meta = meta;
@@ -715,6 +730,9 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
                 {"zone_id", meta.zone_id},
                 {"detail", saved.error().describe()}});
       continue;
+    }
+    if (group_it != groups_.end()) {
+      group_it->second.meta = updated_meta;
     }
     ++adapted_groups;
   }

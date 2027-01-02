@@ -462,4 +462,88 @@ TEST(BaselineServiceTest, DailyEwmaDriftAdaptsMeanAndBoundsVariance) {
   service.stop();
 }
 
+TEST(BaselineServiceTest, DailyDriftKeepsActiveInMemoryGroupInSync) {
+  TempDb temp("drift_active_memory");
+  BaselineConfig config = default_config();
+  std::int64_t now_ms = 0;
+  BaselineServiceOptions options;
+  options.db = &temp.db();
+  options.site_timezone = "UTC";
+  options.config = config;
+  options.background = false;
+  options.now_utc_ms = [&now_ms] { return now_ms; };
+  BaselineService service(std::move(options));
+  ASSERT_TRUE(service.start().ok());
+
+  BaselineRepo repo(temp.db());
+  const std::string hash = "hash00000001";
+  BaselineBucketKey key;
+  key.camera_id = "cam_1";
+  key.zone_id = "bay";
+  key.class_name = "person";
+  key.dow_local = 3;  // Thursday
+  key.hour_local = 10;
+  key.zone_hash = hash;
+  BaselineStatsRow stats;
+  stats.key = key;
+  stats.n = 100;
+  stats.count_mean = 10.0;
+  stats.count_m2 = 100.0;
+  stats.dwell_mean = 20.0;
+  stats.dwell_m2 = 100.0;
+  stats.speed_mean = 0.1;
+  stats.speed_m2 = 100.0;
+  stats.updated_at_utc = "2026-01-01T10:00:00.000Z";
+  ASSERT_TRUE(repo.upsert_stats(stats).ok());
+  BaselineMetaRow meta;
+  meta.camera_id = "cam_1";
+  meta.zone_id = "bay";
+  meta.class_name = "person";
+  meta.zone_hash = hash;
+  meta.first_seen_utc = "2026-01-01T00:00:00.000Z";
+  ASSERT_TRUE(repo.upsert_meta(meta).ok());
+  for (int i = 0; i < 5; ++i) {
+    const std::string start = "2026-01-08T10:0" + std::to_string(i) + ":00.000Z";
+    ASSERT_TRUE(repo
+                    .insert_window(BaselineWindowRow{"cam_1", "bay", "person", start, 30, 40.0,
+                                                     0.2})
+                    .ok());
+  }
+
+  // Load the group into the service's in-memory cache by committing a window
+  // in a different bucket (Friday 2026-01-09 11:00).
+  const std::int64_t load_start = kEpochMs + 8 * kDayMs + 11 * 3'600'000;
+  const auto loaded =
+      service.commit_window(make_observation("bay", hash, load_start, 2), load_start + kMinuteMs);
+  ASSERT_EQ(loaded.size(), 3U);
+
+  now_ms = 1'768'446'300'000;  // 2026-01-15T03:05:00Z, after 03:00 Thursday
+  service.run_maintenance(now_ms);
+
+  auto drifted = repo.get_stats(key);
+  ASSERT_TRUE(drifted.ok());
+  ASSERT_TRUE(drifted.value().has_value());
+  EXPECT_NEAR(drifted.value()->count_mean, 11.0, 1e-9);
+
+  // The next camera observation must score against the drifted in-memory mean
+  // (11.0), not the stale pre-drift value (10.0), and flush from memory must
+  // not overwrite the DB drift with stale data.
+  const std::int64_t next_start = kEpochMs + 14 * kDayMs + 10 * 3'600'000;  // Thu Jan 15 10:00
+  const auto evaluated =
+      service.commit_window(make_observation("bay", hash, next_start, 21), next_start + kMinuteMs);
+  ASSERT_EQ(evaluated.size(), 3U);
+  const auto count_it = std::find_if(evaluated.begin(), evaluated.end(),
+                                     [](const auto& evaluation) {
+                                       return evaluation.metric == "count";
+                                     });
+  ASSERT_NE(count_it, evaluated.end());
+  EXPECT_NEAR(count_it->mean, 11.0, 1e-9);
+  service.flush();
+  drifted = repo.get_stats(key);
+  ASSERT_TRUE(drifted.ok());
+  ASSERT_TRUE(drifted.value().has_value());
+  EXPECT_NEAR(drifted.value()->count_mean, 11.0 + 10.0 / 101.0, 1e-9);
+  service.stop();
+}
+
 }  // namespace

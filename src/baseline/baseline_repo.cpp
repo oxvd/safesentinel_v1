@@ -125,21 +125,16 @@ Status upsert_stats_with(store::Database& db, const BaselineStatsRow& row) {
 
 Status run_transaction(store::Database& db,
                        const std::function<Status()>& body) {
-  const Status begun = db.exec("BEGIN IMMEDIATE");
-  if (!begun) {
-    return begun;
+  auto transaction = db.begin_transaction();
+  if (!transaction) {
+    return Status::error(transaction.error().code, transaction.error().message,
+                         transaction.error().context);
   }
   const Status result = body();
   if (!result) {
-    (void)db.exec("ROLLBACK");
-    return result;
+    return result;  // Transaction destructor rolls back.
   }
-  const Status committed = db.exec("COMMIT");
-  if (!committed) {
-    (void)db.exec("ROLLBACK");
-    return committed;
-  }
-  return Status::success();
+  return transaction.value().commit();
 }
 
 Result<int> delete_with_params(store::Database& db, std::string_view sql,

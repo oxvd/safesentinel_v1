@@ -185,7 +185,21 @@ Result<SecretStore> SecretStore::open(const std::filesystem::path& data_dir,
   std::string key_text = master_key_override;
   if (key_text.empty()) {
     const std::filesystem::path key_file = data_dir / "secrets.key";
-    if (!read_text_file(key_file, key_text)) {
+    std::error_code key_ec;
+    const bool key_exists = std::filesystem::exists(key_file, key_ec);
+    if (key_ec) {
+      return Error{ErrorCode::io_error,
+                   "cannot inspect secrets.key: " + key_ec.message(), "secrets"};
+    }
+    if (key_exists) {
+      if (!std::filesystem::is_regular_file(key_file, key_ec) || key_ec) {
+        return Error{ErrorCode::io_error, "secrets.key is not a readable regular file",
+                     "secrets"};
+      }
+      if (!read_text_file(key_file, key_text)) {
+        return Error{ErrorCode::io_error, "cannot read secrets.key", "secrets"};
+      }
+    } else {
       const auto generated = crypto::random_hex(kKeyBytes);
       if (!generated) {
         return generated.error();
@@ -208,7 +222,25 @@ Result<SecretStore> SecretStore::open(const std::filesystem::path& data_dir,
   store.key_ = key.value();
 
   std::string file_text;
-  if (read_text_file(store.file_path_, file_text) && !file_text.empty()) {
+  std::error_code enc_ec;
+  const bool enc_exists = std::filesystem::exists(store.file_path_, enc_ec);
+  if (enc_ec) {
+    return Error{ErrorCode::io_error,
+                 "cannot inspect secrets.enc: " + enc_ec.message(), "secrets"};
+  }
+  if (enc_exists) {
+    if (!std::filesystem::is_regular_file(store.file_path_, enc_ec) || enc_ec) {
+      return Error{ErrorCode::io_error, "secrets.enc is not a readable regular file",
+                   "secrets"};
+    }
+    if (!read_text_file(store.file_path_, file_text)) {
+      return Error{ErrorCode::io_error, "cannot read secrets.enc", "secrets"};
+    }
+    if (file_text.empty()) {
+      return Error{ErrorCode::parse_error, "secrets.enc is empty", "secrets"};
+    }
+  }
+  if (!file_text.empty()) {
     json document;
     try {
       document = json::parse(file_text);

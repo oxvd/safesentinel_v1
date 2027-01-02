@@ -39,9 +39,14 @@ struct VerificationServiceOptions {
   std::unique_ptr<IVerifier> verifier;
   std::function<std::int64_t()> now_utc_ms;
   // Gated mode: called after the verification result has been stored (or the
-  // request timed out / failed) with event_id so the alert is enqueued.
-  std::function<void(const std::string& event_id)> on_gated_ready;
+  // request timed out / failed) with event_id and verdict. Callers must
+  // suppress the alert when gated_verdict_allows_alert(verdict) is false.
+  std::function<void(const std::string& event_id, Verdict verdict)> on_gated_ready;
 };
+
+inline bool gated_verdict_allows_alert(Verdict verdict) noexcept {
+  return verdict != Verdict::reject;
+}
 
 // Optional VLM verification service (Section 6.10):
 //  - modes off / async (alert sent immediately, result attached later) /

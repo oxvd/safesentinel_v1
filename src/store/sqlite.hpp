@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -69,12 +71,15 @@ class Statement {
 
  private:
   friend class Database;
-  Statement(sqlite3* db, sqlite3_stmt* stmt) noexcept : db_(db), stmt_(stmt) {}
+  Statement(sqlite3* db, sqlite3_stmt* stmt,
+            std::shared_ptr<std::recursive_mutex> mutex) noexcept
+      : db_(db), stmt_(stmt), mutex_(std::move(mutex)) {}
 
   void ensure_column(int column) const;
 
   sqlite3* db_ = nullptr;
   sqlite3_stmt* stmt_ = nullptr;
+  std::shared_ptr<std::recursive_mutex> mutex_;
 };
 
 // Move-only RAII wrapper around a sqlite3 connection.
@@ -87,6 +92,33 @@ class Database {
   Database& operator=(Database&& other) noexcept;
   Database(const Database&) = delete;
   Database& operator=(const Database&) = delete;
+
+  // RAII SQLite transaction. Acquisition holds the connection-wide mutex for
+  // the lifetime of the transaction so concurrent threads cannot interleave
+  // statements into an open BEGIN IMMEDIATE on the shared connection.
+  class Transaction {
+   public:
+    Transaction() = default;
+    ~Transaction();
+    Transaction(Transaction&& other) noexcept;
+    Transaction& operator=(Transaction&& other) noexcept;
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    Status commit();
+    Status rollback();
+
+   private:
+    friend class Database;
+    Database* db_ = nullptr;
+    std::unique_lock<std::recursive_mutex> lock_;
+    bool active_ = false;
+  };
+
+  // Starts a BEGIN IMMEDIATE transaction while holding the connection mutex.
+  // The returned transaction must be committed (or destroyed to roll back).
+  Result<Transaction> begin_transaction();
 
   // Opens (or creates, unless read_only) the database file and applies the
   // connection pragmas. Fails if WAL cannot be enabled on a file-backed DB.
@@ -123,6 +155,7 @@ class Database {
   explicit Database(sqlite3* db) noexcept : db_(db) {}
 
   sqlite3* db_ = nullptr;
+  std::shared_ptr<std::recursive_mutex> mutex_ = std::make_shared<std::recursive_mutex>();
 };
 
 }  // namespace sentinel::store

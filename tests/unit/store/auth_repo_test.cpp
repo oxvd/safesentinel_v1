@@ -192,7 +192,8 @@ TEST(AuthRepoTest, ManagesSessionsAndDeletesUsersWithTheirSessions) {
                   .create_session("hash4", other.value().id, "2026-01-01T00:00:00.000Z",
                                   "2026-02-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z")
                   .ok());
-  ASSERT_TRUE(repo.delete_user(other.value().id).ok());
+  const auto deleted_user = repo.delete_user(other.value().id);
+  ASSERT_TRUE(deleted_user.ok()) << deleted_user.error().describe();
   EXPECT_FALSE(repo.get_user(other.value().id).value().has_value());
   EXPECT_FALSE(repo.get_session("hash4").value().has_value());
   EXPECT_EQ(repo.delete_user(other.value().id).error().code, ErrorCode::not_found);

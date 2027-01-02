@@ -18,6 +18,14 @@ TEST(RedactTest, IdentifiesSensitiveKeys) {
   EXPECT_TRUE(is_sensitive_key("SAFE_SENTINEL_ERP_WEBHOOK_SECRET"));
   EXPECT_TRUE(is_sensitive_key("client_secret"));
   EXPECT_TRUE(is_sensitive_key("master_key"));
+  EXPECT_TRUE(is_sensitive_key("masterKey"));
+  EXPECT_TRUE(is_sensitive_key("accessKey"));
+  EXPECT_TRUE(is_sensitive_key("privateKey"));
+  EXPECT_TRUE(is_sensitive_key("sessionKey"));
+  EXPECT_TRUE(is_sensitive_key("signingKey"));
+  EXPECT_TRUE(is_sensitive_key("encryptionKey"));
+  EXPECT_TRUE(is_sensitive_key("clientSecret"));
+  EXPECT_FALSE(is_sensitive_key("botTokenEnv"));
 
   EXPECT_FALSE(is_sensitive_key("url"));
   EXPECT_FALSE(is_sensitive_key("url_env"));
@@ -61,6 +69,30 @@ TEST(RedactTest, RedactsQuotedAssignmentsInFreeText) {
             "{\"password\":\"***REDACTED***\",\"name\":\"bob\"}");
   EXPECT_EQ(text("{\"nested\":{\"token\": \"abc\", \"ok\": 1}}"),
             "{\"nested\":{\"token\": \"***REDACTED***\", \"ok\": 1}}");
+}
+
+TEST(RedactTest, RedactsCamelCaseKeysAndUnterminatedQuotedValues) {
+  EXPECT_EQ(text("{\"masterKey\":\"abc\",\"accessKey\":\"def\",\"ok\":1}"),
+            "{\"masterKey\":\"***REDACTED***\",\"accessKey\":\"***REDACTED***\",\"ok\":1}");
+  EXPECT_EQ(text("password=\"hunter2"), "password=\"***REDACTED***");
+  EXPECT_EQ(text("password=\"hunter2 and rest"), "password=\"***REDACTED***");
+  EXPECT_EQ(text("{\"privateKey\":\"unterminated"), "{\"privateKey\":\"***REDACTED***");
+
+  nlohmann::json value = {{"masterKey", "a"},
+                          {"accessKey", "b"},
+                          {"privateKey", "c"},
+                          {"sessionKey", "d"},
+                          {"signingKey", "e"},
+                          {"encryptionKey", "f"},
+                          {"plain", "keep"}};
+  const nlohmann::json redacted = json_copy(value);
+  EXPECT_EQ(redacted.at("masterKey"), "***REDACTED***");
+  EXPECT_EQ(redacted.at("accessKey"), "***REDACTED***");
+  EXPECT_EQ(redacted.at("privateKey"), "***REDACTED***");
+  EXPECT_EQ(redacted.at("sessionKey"), "***REDACTED***");
+  EXPECT_EQ(redacted.at("signingKey"), "***REDACTED***");
+  EXPECT_EQ(redacted.at("encryptionKey"), "***REDACTED***");
+  EXPECT_EQ(redacted.at("plain"), "keep");
 }
 
 TEST(RedactTest, JsonRedactionIsRecursive) {

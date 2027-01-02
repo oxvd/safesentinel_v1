@@ -926,8 +926,8 @@ bool Runtime::start(std::string& error, int& exit_code) {
     verification_options.logger = s.logger.get();
     alert::AlertDispatcher* dispatcher = s.alert_dispatcher.get();
     verification_options.on_gated_ready =
-        [dispatcher](const std::string& event_id) {
-          if (dispatcher != nullptr) {
+        [dispatcher](const std::string& event_id, verify::Verdict verdict) {
+          if (dispatcher != nullptr && verify::gated_verdict_allows_alert(verdict)) {
             dispatcher->on_event_confirmed(event_id);
           }
         };

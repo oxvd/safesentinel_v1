@@ -34,20 +34,33 @@ std::string to_lower_ascii(std::string value) {
 
 Statement::~Statement() {
   if (stmt_ != nullptr) {
-    sqlite3_finalize(stmt_);
+    if (mutex_) {
+      std::lock_guard<std::recursive_mutex> lock(*mutex_);
+      sqlite3_finalize(stmt_);
+    } else {
+      sqlite3_finalize(stmt_);
+    }
   }
 }
 
 Statement::Statement(Statement&& other) noexcept
-    : db_(std::exchange(other.db_, nullptr)), stmt_(std::exchange(other.stmt_, nullptr)) {}
+    : db_(std::exchange(other.db_, nullptr)),
+      stmt_(std::exchange(other.stmt_, nullptr)),
+      mutex_(std::move(other.mutex_)) {}
 
 Statement& Statement::operator=(Statement&& other) noexcept {
   if (this != &other) {
     if (stmt_ != nullptr) {
-      sqlite3_finalize(stmt_);
+      if (mutex_) {
+        std::lock_guard<std::recursive_mutex> lock(*mutex_);
+        sqlite3_finalize(stmt_);
+      } else {
+        sqlite3_finalize(stmt_);
+      }
     }
     db_ = std::exchange(other.db_, nullptr);
     stmt_ = std::exchange(other.stmt_, nullptr);
+    mutex_ = std::move(other.mutex_);
   }
   return *this;
 }
@@ -56,6 +69,7 @@ void Statement::bind(int index, std::int64_t value) {
   if (index <= 0) {
     throw std::invalid_argument("SQLite parameter index must be >= 1");
   }
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const int rc = sqlite3_bind_int64(stmt_, index, value);
   if (rc != SQLITE_OK) {
     throw std::runtime_error("sqlite3_bind_int64 failed: " + sqlite_message(db_));
@@ -66,6 +80,7 @@ void Statement::bind(int index, double value) {
   if (index <= 0) {
     throw std::invalid_argument("SQLite parameter index must be >= 1");
   }
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const int rc = sqlite3_bind_double(stmt_, index, value);
   if (rc != SQLITE_OK) {
     throw std::runtime_error("sqlite3_bind_double failed: " + sqlite_message(db_));
@@ -76,6 +91,7 @@ void Statement::bind(int index, std::string_view value) {
   if (index <= 0) {
     throw std::invalid_argument("SQLite parameter index must be >= 1");
   }
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const int rc = sqlite3_bind_text(stmt_, index, value.data(), static_cast<int>(value.size()),
                                   SQLITE_TRANSIENT);
   if (rc != SQLITE_OK) {
@@ -97,6 +113,7 @@ void Statement::bind_null(int index) {
   if (index <= 0) {
     throw std::invalid_argument("SQLite parameter index must be >= 1");
   }
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const int rc = sqlite3_bind_null(stmt_, index);
   if (rc != SQLITE_OK) {
     throw std::runtime_error("sqlite3_bind_null failed: " + sqlite_message(db_));
@@ -107,6 +124,7 @@ Status Statement::reset() {
   if (stmt_ == nullptr) {
     return Status::error(ErrorCode::internal_error, "statement is not prepared", "reset");
   }
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const int rc = sqlite3_reset(stmt_);
   sqlite3_clear_bindings(stmt_);
   if (rc != SQLITE_OK) {
@@ -120,6 +138,7 @@ Status Statement::step(bool& has_row) {
   if (stmt_ == nullptr) {
     return Status::error(ErrorCode::internal_error, "statement is not prepared", "step");
   }
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const int rc = sqlite3_step(stmt_);
   if (rc == SQLITE_ROW) {
     has_row = true;
@@ -188,7 +207,12 @@ Database::~Database() {
   }
 }
 
-Database::Database(Database&& other) noexcept : db_(std::exchange(other.db_, nullptr)) {}
+Database::Database(Database&& other) noexcept
+    : db_(std::exchange(other.db_, nullptr)), mutex_(std::move(other.mutex_)) {
+  if (!mutex_) {
+    mutex_ = std::make_shared<std::recursive_mutex>();
+  }
+}
 
 Database& Database::operator=(Database&& other) noexcept {
   if (this != &other) {
@@ -196,8 +220,80 @@ Database& Database::operator=(Database&& other) noexcept {
       sqlite3_close(db_);
     }
     db_ = std::exchange(other.db_, nullptr);
+    mutex_ = std::move(other.mutex_);
+    if (!mutex_) {
+      mutex_ = std::make_shared<std::recursive_mutex>();
+    }
   }
   return *this;
+}
+
+Database::Transaction::~Transaction() {
+  if (active_) {
+    (void)rollback();
+  }
+}
+
+Database::Transaction::Transaction(Transaction&& other) noexcept
+    : db_(std::exchange(other.db_, nullptr)),
+      lock_(std::move(other.lock_)),
+      active_(std::exchange(other.active_, false)) {}
+
+Database::Transaction& Database::Transaction::operator=(Transaction&& other) noexcept {
+  if (this != &other) {
+    if (active_) {
+      (void)rollback();
+    }
+    db_ = std::exchange(other.db_, nullptr);
+    lock_ = std::move(other.lock_);
+    active_ = std::exchange(other.active_, false);
+  }
+  return *this;
+}
+
+core::Status Database::Transaction::commit() {
+  if (!active_ || db_ == nullptr) {
+    return Status::error(ErrorCode::invalid_argument, "transaction is not active", "commit");
+  }
+  const Status committed = db_->exec("COMMIT");
+  if (!committed) {
+    (void)db_->exec("ROLLBACK");
+  }
+  active_ = false;
+  db_ = nullptr;
+  if (lock_.owns_lock()) {
+    lock_.unlock();
+  }
+  return committed;
+}
+
+core::Status Database::Transaction::rollback() {
+  if (!active_ || db_ == nullptr) {
+    return Status::success();
+  }
+  const Status rolled = db_->exec("ROLLBACK");
+  active_ = false;
+  db_ = nullptr;
+  if (lock_.owns_lock()) {
+    lock_.unlock();
+  }
+  return rolled;
+}
+
+Result<Database::Transaction> Database::begin_transaction() {
+  std::unique_lock<std::recursive_mutex> lock(*mutex_);
+  if (db_ == nullptr) {
+    return Error{ErrorCode::db_error, "database connection is not open", "begin_transaction"};
+  }
+  const Status begun = exec("BEGIN IMMEDIATE");
+  if (!begun) {
+    return Error{begun.error().code, begun.error().message, begun.error().context};
+  }
+  Transaction transaction;
+  transaction.db_ = this;
+  transaction.lock_ = std::move(lock);
+  transaction.active_ = true;
+  return transaction;
 }
 
 Result<Database> Database::open(const std::filesystem::path& file, const SqliteOptions& options) {
@@ -278,6 +374,7 @@ Result<Database> Database::open(const std::filesystem::path& file, const SqliteO
 }
 
 Status Database::close() {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   if (db_ == nullptr) {
     return Status::success();
   }
@@ -290,6 +387,7 @@ Status Database::close() {
 }
 
 Status Database::exec(std::string_view sql) const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   if (db_ == nullptr) {
     return not_open_status("exec");
   }
@@ -308,6 +406,7 @@ Status Database::exec(std::string_view sql) const {
 }
 
 Result<Statement> Database::prepare(std::string_view sql) const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   if (db_ == nullptr) {
     return Error{ErrorCode::db_error, "database connection is not open", "prepare"};
   }
@@ -321,10 +420,11 @@ Result<Statement> Database::prepare(std::string_view sql) const {
   if (raw == nullptr) {
     return Error{ErrorCode::invalid_argument, "SQL text contains no statement", "prepare"};
   }
-  return Statement(db_, raw);
+  return Statement(db_, raw, mutex_);
 }
 
 Result<std::string> Database::pragma(std::string_view name) const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   const bool valid = !name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) {
     return std::isalnum(c) != 0 || c == '_' || c == ' ';
   });
@@ -348,6 +448,7 @@ Result<std::string> Database::pragma(std::string_view name) const {
 }
 
 Status Database::quick_check() const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   Result<Statement> statement = prepare("PRAGMA quick_check");
   if (!statement) {
     return Status::error(statement.error().code, statement.error().message, "quick_check");
@@ -369,10 +470,12 @@ Status Database::quick_check() const {
 }
 
 std::int64_t Database::last_insert_rowid() const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   return db_ != nullptr ? sqlite3_last_insert_rowid(db_) : 0;
 }
 
 Status Database::backup_to(const std::filesystem::path& destination) const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
   if (db_ == nullptr) {
     return not_open_status("backup_to");
   }
@@ -421,6 +524,9 @@ Status Database::backup_to(const std::filesystem::path& destination) const {
   return Status::success();
 }
 
-int Database::changes() const { return db_ != nullptr ? sqlite3_changes(db_) : 0; }
+int Database::changes() const {
+  std::lock_guard<std::recursive_mutex> lock(*mutex_);
+  return db_ != nullptr ? sqlite3_changes(db_) : 0;
+}
 
 }  // namespace sentinel::store

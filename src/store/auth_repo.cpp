@@ -212,15 +212,15 @@ Status AuthRepo::delete_user(std::int64_t id) const {
   if (!db_->is_open()) {
     return Status::error(ErrorCode::db_error, "database connection is not open", "auth_repo");
   }
-  Status sessions = db_->exec("BEGIN IMMEDIATE");
-  if (!sessions) {
-    return sessions;
+  auto transaction = db_->begin_transaction();
+  if (!transaction) {
+    return Status::error(transaction.error().code, transaction.error().message,
+                         transaction.error().context);
   }
   {
     Result<Statement> remove_sessions =
         db_->prepare("DELETE FROM sessions WHERE user_id = ?1");
     if (!remove_sessions) {
-      (void)db_->exec("ROLLBACK");
       return Status::error(remove_sessions.error().code, remove_sessions.error().message,
                            remove_sessions.error().context);
     }
@@ -228,26 +228,22 @@ Status AuthRepo::delete_user(std::int64_t id) const {
     bool has_row = false;
     Status stepped = remove_sessions.value().step(has_row);
     if (!stepped) {
-      (void)db_->exec("ROLLBACK");
       return stepped;
     }
   }
-  Status deleted = Status::success();
   {
     Result<Statement> statement = db_->prepare("DELETE FROM users WHERE id = ?1 RETURNING id");
     if (!statement) {
-      (void)db_->exec("ROLLBACK");
       return Status::error(statement.error().code, statement.error().message,
                            statement.error().context);
     }
     statement.value().bind(1, id);
-    deleted = require_row(statement.value(), "user " + std::to_string(id));
+    const Status deleted = require_row(statement.value(), "user " + std::to_string(id));
+    if (!deleted) {
+      return deleted;
+    }
   }
-  if (!deleted) {
-    (void)db_->exec("ROLLBACK");
-    return deleted;
-  }
-  return db_->exec("COMMIT");
+  return transaction.value().commit();
 }
 
 Status AuthRepo::create_session(std::string_view token_hash, std::int64_t user_id,

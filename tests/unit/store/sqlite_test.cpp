@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "core/time.hpp"
@@ -249,6 +251,75 @@ TEST(SqliteTest, BusyTimeoutReportsLockedDatabase) {
   ASSERT_TRUE(setup.value().exec("ROLLBACK").ok());
 
   EXPECT_TRUE(second.value().exec("INSERT INTO t(v) VALUES (1)").ok());
+}
+
+TEST(SqliteTest, TransactionMutexSerializesOtherThreadsUntilRollback) {
+  TempDbPath db_file("sqlite_tx_mutex");
+  auto opened = Database::open(db_file.path());
+  ASSERT_TRUE(opened.ok()) << opened.error().describe();
+  Database& db = opened.value();
+  ASSERT_TRUE(db.exec("CREATE TABLE t(v TEXT NOT NULL)").ok());
+
+  std::atomic<bool> first_inserted{false};
+  std::atomic<bool> second_attempted{false};
+  std::atomic<bool> second_ok{false};
+  std::thread first([&] {
+    auto tx = db.begin_transaction();
+    ASSERT_TRUE(tx.ok()) << tx.error().describe();
+    ASSERT_TRUE(db.exec("INSERT INTO t(v) VALUES ('first')").ok());
+    first_inserted.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const auto rolled = tx.value().rollback();
+    ASSERT_TRUE(rolled.ok()) << rolled.error().describe();
+  });
+  std::thread second([&] {
+    while (!first_inserted.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    second_attempted.store(true);
+    const auto inserted = db.exec("INSERT INTO t(v) VALUES ('second')");
+    second_ok.store(inserted.ok());
+  });
+  first.join();
+  second.join();
+  EXPECT_TRUE(second_attempted.load());
+  EXPECT_TRUE(second_ok.load());
+
+  auto select = db.prepare("SELECT v FROM t ORDER BY v");
+  ASSERT_TRUE(select.ok());
+  std::vector<std::string> rows;
+  for (;;) {
+    bool has_row = false;
+    ASSERT_TRUE(select.value().step(has_row).ok());
+    if (!has_row) {
+      break;
+    }
+    rows.push_back(select.value().column_text(0));
+  }
+  // Without the connection transaction mutex the second insert joined the
+  // first transaction and was rolled back with it.
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], "second");
+}
+
+TEST(SqliteTest, TransactionRollsBackWhenScopeExits) {
+  TempDbPath db_file("sqlite_tx_raii");
+  auto opened = Database::open(db_file.path());
+  ASSERT_TRUE(opened.ok());
+  Database& db = opened.value();
+  ASSERT_TRUE(db.exec("CREATE TABLE t(v TEXT NOT NULL)").ok());
+  {
+    auto tx = db.begin_transaction();
+    ASSERT_TRUE(tx.ok());
+    EXPECT_TRUE(tx.value().active());
+    ASSERT_TRUE(db.exec("INSERT INTO t(v) VALUES ('rolled')").ok());
+  }
+  auto count = db.prepare("SELECT COUNT(*) FROM t");
+  ASSERT_TRUE(count.ok());
+  bool has_row = false;
+  ASSERT_TRUE(count.value().step(has_row).ok());
+  ASSERT_TRUE(has_row);
+  EXPECT_EQ(count.value().column_int64(0), 0);
 }
 
 TEST(SqliteTest, MoveTransfersOwnership) {

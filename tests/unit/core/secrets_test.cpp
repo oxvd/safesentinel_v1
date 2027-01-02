@@ -152,3 +152,31 @@ TEST(SecretStoreTest, RejectsTamperedOrMalformedFiles) {
   ASSERT_FALSE(malformed.ok());
   EXPECT_EQ(malformed.error().code, ErrorCode::parse_error);
 }
+
+TEST(SecretStoreTest, RejectsUnusableSecretPathsWithoutOverwriting) {
+  {
+    TempDir dir("secrets_bad_key");
+    ASSERT_TRUE(std::filesystem::create_directory(dir.path() / "secrets.key"));
+    auto opened = SecretStore::open(dir.path());
+    ASSERT_FALSE(opened.ok());
+    EXPECT_EQ(opened.error().code, ErrorCode::io_error);
+    EXPECT_TRUE(std::filesystem::is_directory(dir.path() / "secrets.key"));
+  }
+  {
+    TempDir dir("secrets_bad_enc");
+    ASSERT_TRUE(std::filesystem::create_directory(dir.path() / "secrets.enc"));
+    auto opened = SecretStore::open(dir.path());
+    ASSERT_FALSE(opened.ok());
+    EXPECT_EQ(opened.error().code, ErrorCode::io_error);
+    EXPECT_TRUE(std::filesystem::is_directory(dir.path() / "secrets.enc"));
+  }
+  {
+    TempDir dir("secrets_empty_enc");
+    {
+      std::ofstream stream(dir.path() / "secrets.enc", std::ios::binary | std::ios::trunc);
+    }
+    auto opened = SecretStore::open(dir.path());
+    ASSERT_FALSE(opened.ok());
+    EXPECT_EQ(opened.error().code, ErrorCode::parse_error);
+  }
+}

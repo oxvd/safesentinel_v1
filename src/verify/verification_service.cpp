@@ -126,7 +126,7 @@ void VerificationService::stop() {
     result.reason = "verification service stopped";
     store_verification_result(job.event_id, "unverified", result, config, now_utc_ms());
     if (job.gated && options_.on_gated_ready) {
-      options_.on_gated_ready(job.event_id);
+      options_.on_gated_ready(job.event_id, result.verdict);
     }
   }
 }
@@ -338,7 +338,7 @@ void VerificationService::worker_loop() {
               {"confidence", result.confidence},
               {"reason", result.reason}});
     if (job.gated && options_.on_gated_ready) {
-      options_.on_gated_ready(job.event_id);
+      options_.on_gated_ready(job.event_id, result.verdict);
     }
   }
 }

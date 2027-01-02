@@ -9,13 +9,25 @@ namespace {
 
 std::string normalize_key(std::string_view key) {
   std::string out;
-  out.reserve(key.size());
-  for (const char c : key) {
+  out.reserve(key.size() + 4U);
+  for (std::size_t i = 0; i < key.size(); ++i) {
+    const char c = key[i];
     if (c == '-' || c == '.' || c == ' ' || c == ':') {
-      out.push_back('_');
-    } else {
-      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+      if (!out.empty() && out.back() != '_') {
+        out.push_back('_');
+      }
+      continue;
     }
+    if (std::isupper(static_cast<unsigned char>(c)) != 0) {
+      const bool prev_lower =
+          i > 0 && std::islower(static_cast<unsigned char>(key[i - 1])) != 0;
+      const bool next_lower =
+          i + 1 < key.size() && std::islower(static_cast<unsigned char>(key[i + 1])) != 0;
+      if (!out.empty() && out.back() != '_' && (prev_lower || next_lower)) {
+        out.push_back('_');
+      }
+    }
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
   return out;
 }
@@ -203,6 +215,12 @@ bool try_redact_assignment(std::string_view input, std::size_t pos, std::string&
       next = cursor + 1;
       return true;
     }
+    // Unterminated quoted value: redact through the remainder of the input
+    // instead of leaking the rest of the secret.
+    out.append(input.substr(pos, value_start + 1 - pos));
+    out += kMarker;
+    next = cursor;
+    return true;
   }
 
   const bool colon_style = separator == ':';

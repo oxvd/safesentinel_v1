@@ -240,10 +240,12 @@ TEST(VerificationServiceTest, GatedHoldsAlertCallbackUntilVerificationCompletes)
   std::mutex callback_mutex;
   std::condition_variable callback_cv;
   std::vector<std::string> callbacks;
-  options.on_gated_ready = [&](const std::string& event_id) {
+  std::vector<Verdict> callback_verdicts;
+  options.on_gated_ready = [&](const std::string& event_id, Verdict verdict) {
     {
       std::lock_guard<std::mutex> lock(callback_mutex);
       callbacks.push_back(event_id);
+      callback_verdicts.push_back(verdict);
     }
     callback_cv.notify_all();
   };
@@ -268,6 +270,9 @@ TEST(VerificationServiceTest, GatedHoldsAlertCallbackUntilVerificationCompletes)
     ASSERT_TRUE(callback_cv.wait_for(lock, std::chrono::seconds(2),
                                      [&] { return !callbacks.empty(); }));
     EXPECT_EQ(callbacks.front(), "evt_gated");
+    ASSERT_EQ(callback_verdicts.size(), 1U);
+    EXPECT_EQ(callback_verdicts.front(), Verdict::reject);
+    EXPECT_FALSE(sentinel::verify::gated_verdict_allows_alert(callback_verdicts.front()));
   }
   const auto fetched = repo.get("evt_gated");
   ASSERT_TRUE(fetched.ok() && fetched.value().has_value());
@@ -309,7 +314,11 @@ TEST(VerificationServiceTest, GatedTimeoutIsBoundedByMaxWaitAndFailsOpen) {
   options.config.max_wait_ms = 400;
   options.config.endpoint_url = "http://127.0.0.1:9/v1/chat/completions";
   std::atomic<int> callbacks{0};
-  options.on_gated_ready = [&](const std::string&) { ++callbacks; };
+  std::atomic<bool> saw_unsure{false};
+  options.on_gated_ready = [&](const std::string&, Verdict verdict) {
+    if (verdict == Verdict::unsure) { saw_unsure.store(true); }
+    ++callbacks;
+  };
   VerificationService service(std::move(options));
   ASSERT_TRUE(service.start().ok());
 
@@ -320,6 +329,7 @@ TEST(VerificationServiceTest, GatedTimeoutIsBoundedByMaxWaitAndFailsOpen) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   EXPECT_EQ(callbacks.load(), 1);
+  EXPECT_TRUE(saw_unsure.load());
   EXPECT_EQ(raw_http->last_timeout_ms, 400);
   const auto fetched = repo.get("evt_timeout");
   ASSERT_TRUE(fetched.ok() && fetched.value().has_value());
@@ -328,6 +338,13 @@ TEST(VerificationServiceTest, GatedTimeoutIsBoundedByMaxWaitAndFailsOpen) {
   EXPECT_EQ(stored.at("state"), "unverified");
   EXPECT_NE(stored.at("reason").get<std::string>().find("timed out"), std::string::npos);
   service.stop();
+}
+
+TEST(VerificationServiceTest, GatedVerdictPolicySuppressesOnlyReject) {
+  using sentinel::verify::gated_verdict_allows_alert;
+  EXPECT_TRUE(gated_verdict_allows_alert(Verdict::confirm));
+  EXPECT_TRUE(gated_verdict_allows_alert(Verdict::unsure));
+  EXPECT_FALSE(gated_verdict_allows_alert(Verdict::reject));
 }
 
 TEST(VerificationServiceTest, EnforcesPerCameraMinuteAndGlobalDailyRateLimits) {

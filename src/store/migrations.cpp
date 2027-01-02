@@ -351,35 +351,34 @@ Result<MigrationResult> migrate(Database& db, const std::vector<Migration>& migr
   for (std::size_t i = applied_versions.size(); i < migrations.size(); ++i) {
     const Migration& migration = migrations[i];
 
-    Status begin = db.exec("BEGIN IMMEDIATE");
-    if (!begin) {
-      return fail_migration(begin, migration);
+    auto transaction = db.begin_transaction();
+    if (!transaction) {
+      return fail_migration(Status::error(transaction.error().code, transaction.error().message),
+                            migration);
     }
 
     Status apply = db.exec(migration.sql);
     if (!apply) {
-      (void)db.exec("ROLLBACK");
       return fail_migration(apply, migration);
     }
 
-    Result<Statement> insert = db.prepare(
-        "INSERT INTO schema_migrations(version, applied_at_utc) VALUES (?1, ?2)");
-    if (!insert) {
-      (void)db.exec("ROLLBACK");
-      return fail_migration(Status::error(insert.error().code, insert.error().message), migration);
-    }
-    insert.value().bind(1, static_cast<std::int64_t>(migration.version));
-    insert.value().bind(2, core::format_utc_ms(core::utc_now_ms()));
-    bool has_row = false;
-    Status inserted = insert.value().step(has_row);
-    if (!inserted) {
-      (void)db.exec("ROLLBACK");
-      return fail_migration(inserted, migration);
+    {
+      Result<Statement> insert = db.prepare(
+          "INSERT INTO schema_migrations(version, applied_at_utc) VALUES (?1, ?2)");
+      if (!insert) {
+        return fail_migration(Status::error(insert.error().code, insert.error().message), migration);
+      }
+      insert.value().bind(1, static_cast<std::int64_t>(migration.version));
+      insert.value().bind(2, core::format_utc_ms(core::utc_now_ms()));
+      bool has_row = false;
+      const Status inserted = insert.value().step(has_row);
+      if (!inserted) {
+        return fail_migration(inserted, migration);
+      }
     }
 
-    Status commit = db.exec("COMMIT");
+    const Status commit = transaction.value().commit();
     if (!commit) {
-      (void)db.exec("ROLLBACK");
       return fail_migration(commit, migration);
     }
     ++result.applied_count;
