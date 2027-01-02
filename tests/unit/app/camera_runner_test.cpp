@@ -3,19 +3,27 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "app/inference_router.hpp"
+#include "app/vision_config.hpp"
 #include "core/logging.hpp"
 #include "core/metrics.hpp"
 #include "store/health_repo.hpp"
 #include "store/migrations.hpp"
 #include "store/sqlite.hpp"
+#include "vision/detector_backend.hpp"
+#include "vision/inference.hpp"
 
 using sentinel::app::build_media_options;
 using sentinel::app::CameraRunner;
@@ -223,6 +231,110 @@ TEST_F(CameraRunnerTest, StreamsFileFixturePublishesHealthAndStops) {
   ASSERT_TRUE(stopped.value().has_value());
   EXPECT_EQ(stopped.value()->state, "stopped");
   EXPECT_GE(metrics().counter("frames_decoded", labels), 1);
+}
+
+namespace {
+
+class BlockingDetectorBackend final : public sentinel::vision::IDetectorBackend {
+ public:
+  explicit BlockingDetectorBackend(std::function<void()> on_detect)
+      : on_detect_(std::move(on_detect)) {}
+
+  std::vector<sentinel::vision::Detection> detect(const cv::Mat&) override {
+    if (on_detect_) {
+      on_detect_();
+    }
+    return {};
+  }
+
+ private:
+  std::function<void()> on_detect_;
+};
+
+struct DetectGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool entered = false;
+  bool open = false;
+
+  void enter() {
+    std::unique_lock<std::mutex> lock(mutex);
+    entered = true;
+    cv.notify_all();
+    cv.wait(lock, [this] { return open; });
+  }
+
+  bool wait_entered(int timeout_ms = 10000) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                       [this] { return entered; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      open = true;
+    }
+    cv.notify_all();
+  }
+};
+
+bool wait_for_true(const std::function<bool()>& predicate, int timeout_ms = 5000) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return predicate();
+}
+
+}  // namespace
+
+TEST_F(CameraRunnerTest, ReplacesPendingFrameWhileInferenceIsInFlight) {
+  auto config = std::make_shared<sentinel::app::VisionPipelineConfig>();
+  config->camera_id = "cam_file";
+  config->camera_name = "Fixture camera";
+  config->analysis_fps = 10.0;
+  config->evidence_fps = 10.0;
+  config->stream_width = 64;
+  config->stream_height = 48;
+  config->motion_gate.enabled = false;
+  config->rule_set.camera_id = config->camera_id;
+
+  sentinel::app::InferenceResultRouter router;
+  DetectGate gate;
+  sentinel::vision::InferenceServiceOptions service_options;
+  service_options.workers = 1;
+  service_options.max_queue_depth = 4;
+  service_options.on_result = [&router](sentinel::vision::InferenceResult result) {
+    router.push(std::move(result));
+  };
+  sentinel::vision::InferenceService service(
+      [&gate]() {
+        return std::make_unique<BlockingDetectorBackend>([&gate] { gate.enter(); });
+      },
+      service_options);
+  service.start();
+
+  auto options = runner_options();
+  options.pipeline_config = config;
+  options.inference_router = &router;
+  options.inference_service = &service;
+  CameraRunner runner(file_camera(), options, metrics(), logger(), repo());
+  runner.start();
+
+  ASSERT_TRUE(gate.wait_entered());
+  // While the only worker is blocked on the first frame, the camera loop must
+  // keep submitting newer analysis frames and replace the stale pending one.
+  const bool replaced = wait_for_true([&] { return service.dropped_count() >= 1; });
+  gate.release();
+  EXPECT_TRUE(replaced);
+
+  runner.request_stop();
+  runner.join();
+  service.stop();
 }
 
 TEST_F(CameraRunnerTest, ReportsMissingStreamEnvVarAsFailed) {

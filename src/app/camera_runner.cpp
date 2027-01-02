@@ -284,7 +284,6 @@ void CameraRunner::run() {
                                                            active_config->evidence_fps);
       vision::InferenceService* active_inference = options_.inference_service;
       std::string active_timezone = options_.site_timezone;
-      bool inference_in_flight = false;
       std::uint64_t pipeline_generation = 0;
       std::uint64_t analysis_seq = 0;
       std::int64_t last_timeline_ms = 0;
@@ -297,10 +296,9 @@ void CameraRunner::run() {
           return;
         }
         for (vision::InferenceResult& result : options_.inference_router->drain(config_.id)) {
-          inference_in_flight = false;
           // A result produced for a pipeline configuration that has since
-          // been replaced is drained (releasing the in-flight slot) but never
-          // applied to the new pipeline state.
+          // been replaced is drained but never applied to the new pipeline
+          // state.
           if (result.generation != pipeline_generation) {
             continue;
           }
@@ -471,10 +469,9 @@ void CameraRunner::run() {
                                                           options_.baseline_service);
               sampler = std::make_unique<media::FrameSampler>(active_config->analysis_fps,
                                                               active_config->evidence_fps);
-              // Keep any in-flight request counted; its result belongs to the
-              // old generation and is discarded when drained. This prevents
-              // overlapping submissions and stale detections in the new
-              // pipeline.
+              // In-flight results from the old generation are discarded when
+              // drained; new-generation frames replace any stale pending
+              // request for this camera in InferenceService.
               ++pipeline_generation;
               if (logger_ != nullptr) {
                 logger_->info("vision", "camera pipeline reconfigured",
@@ -542,17 +539,20 @@ void CameraRunner::run() {
             last_timeline_ms = timeline_ms;
             const CameraPipeline::PreparedFrame prepared =
                 pipeline->prepare(frame.bgr, timeline_ms);
-            if (prepared.decision.run_detector && !inference_in_flight &&
-                active_inference != nullptr) {
+            if (prepared.decision.run_detector && active_inference != nullptr) {
+              // Submit every selected analysis frame. InferenceService allows
+              // one in-flight request per camera but keeps a single latest
+              // pending frame, so a newer frame replaces the stale pending one
+              // while the previous result is still running. This keeps
+              // tracker updates fresh under multi-camera load instead of
+              // processing queued frames whose timestamps are already old.
               vision::InferenceRequest request;
               request.camera_id = config_.id;
               request.frame_seq = ++analysis_seq;
               request.frame = prepared.analysis;
               request.timestamp_mono_ms = timeline_ms;
               request.generation = pipeline_generation;
-              if (active_inference->submit(std::move(request))) {
-                inference_in_flight = true;
-              }
+              (void)active_inference->submit(std::move(request));
             }
             const std::int64_t wall_ms = core::utc_now_ms();
             const std::vector<rules::RuleEvent> events =

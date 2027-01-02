@@ -35,6 +35,12 @@ config history.
   model; the capacity proxy showed `workers: 2` caps 8-camera throughput near
   ~8.7 detections/s even with 8 vCPUs — tune workers only with the capacity lab
   and target-hardware measurements.
+- The camera loop submits every analysis frame selected for detection;
+  `InferenceService` keeps at most one in-flight request per camera and only
+  the latest pending frame. Under load, newer frames replace stale pending ones
+  (`frames_dropped{camera_id}` counts replacements), so workers process fresh
+  frames instead of an old queue. `detect_latency_ms` measures worker inference
+  time, not queue wait.
 - Use **System & Backup -> Metrics** to inspect `detect_latency_ms`,
   `queue_depth`, `frames_dropped`, `gate_skips`, `detector_runs` and RSS/CPU.
 
