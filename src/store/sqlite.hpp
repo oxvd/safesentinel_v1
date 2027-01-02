@@ -119,6 +119,9 @@ class Database {
   // Starts a BEGIN IMMEDIATE transaction while holding the connection mutex.
   // The returned transaction must be committed (or destroyed to roll back).
   Result<Transaction> begin_transaction();
+  // Starts a BEGIN DEFERRED read transaction (consistent read snapshot,
+  // usable on read-only connections) while holding the connection mutex.
+  Result<Transaction> begin_read_transaction() const;
 
   // Opens (or creates, unless read_only) the database file and applies the
   // connection pragmas. Fails if WAL cannot be enabled on a file-backed DB.

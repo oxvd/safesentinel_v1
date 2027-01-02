@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -120,6 +121,14 @@ Result<int> exec_returning_count(const Database& db, const std::string& sql,
   return count;
 }
 
+int clamp_count_to_int(std::int64_t value) {
+  if (value <= 0) {
+    return 0;
+  }
+  return value > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max()
+                                                 : static_cast<int>(value);
+}
+
 Status require_row(Statement& statement, std::string_view id) {
   bool has_row = false;
   Status stepped = statement.step(has_row);
@@ -215,6 +224,13 @@ Status EventRepo::update_progress(std::string_view id, std::string_view severity
                          statement.error().context);
   }
   Statement& stmt = statement.value();
+  const auto bind_optional_string = [&stmt](int index, const std::string& value) {
+    if (value.empty()) {
+      stmt.bind_null(index);
+    } else {
+      stmt.bind(index, value);
+    }
+  };
   stmt.bind(1, id);
   stmt.bind(2, severity);
   if (score.has_value()) {
@@ -222,9 +238,9 @@ Status EventRepo::update_progress(std::string_view id, std::string_view severity
   } else {
     stmt.bind_null(3);
   }
-  stmt.bind(4, reason);
-  stmt.bind(5, metrics_json);
-  stmt.bind(6, subjects_json);
+  bind_optional_string(4, reason);
+  bind_optional_string(5, metrics_json);
+  bind_optional_string(6, subjects_json);
   stmt.bind(7, updated_at_utc);
   return require_row(stmt, id);
 }
@@ -414,43 +430,49 @@ Result<std::vector<EventRecord>> EventRepo::list_by_camera(std::string_view came
       });
 }
 
-Result<std::vector<EventRecord>> EventRepo::list_active() const {
+Result<std::vector<EventRecord>> EventRepo::list_active(std::size_t limit) const {
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "event_repo"};
   }
+  const std::int64_t bound_limit =
+      static_cast<std::int64_t>(std::clamp<std::size_t>(limit == 0 ? 1 : limit, 1, 10000));
   return query_records(*db_,
                        std::string("SELECT ") + kSelectColumns +
                            " FROM events WHERE event_state = 'active' "
-                           "ORDER BY started_at_utc DESC, id DESC",
-                       {});
+                           "ORDER BY started_at_utc DESC, id DESC LIMIT ?1",
+                       [bound_limit](Statement& stmt) { stmt.bind(1, bound_limit); });
 }
 
-Result<std::vector<EventRecord>> EventRepo::list_events_with_clip() const {
+Result<std::vector<EventRecord>> EventRepo::list_events_with_clip(std::size_t limit) const {
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "event_repo"};
   }
+  const std::int64_t bound_limit =
+      static_cast<std::int64_t>(std::clamp<std::size_t>(limit == 0 ? 1 : limit, 1, 10000));
   return query_records(
       *db_,
       std::string("SELECT ") + kSelectColumns +
           " FROM events WHERE clip_path IS NOT NULL AND clip_path != '' "
           "ORDER BY CASE severity WHEN 'low' THEN 0 WHEN 'medium' THEN 1 "
           "WHEN 'high' THEN 2 WHEN 'critical' THEN 3 ELSE 4 END ASC, "
-          "started_at_utc ASC, id ASC",
-      {});
+          "started_at_utc ASC, id ASC LIMIT ?1",
+      [bound_limit](Statement& stmt) { stmt.bind(1, bound_limit); });
 }
 
-Result<std::vector<EventRecord>> EventRepo::list_events_with_snapshot() const {
+Result<std::vector<EventRecord>> EventRepo::list_events_with_snapshot(std::size_t limit) const {
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "event_repo"};
   }
+  const std::int64_t bound_limit =
+      static_cast<std::int64_t>(std::clamp<std::size_t>(limit == 0 ? 1 : limit, 1, 10000));
   return query_records(
       *db_,
       std::string("SELECT ") + kSelectColumns +
           " FROM events WHERE snapshot_path IS NOT NULL AND snapshot_path != '' "
           "ORDER BY CASE severity WHEN 'low' THEN 0 WHEN 'medium' THEN 1 "
           "WHEN 'high' THEN 2 WHEN 'critical' THEN 3 ELSE 4 END ASC, "
-          "started_at_utc ASC, id ASC",
-      {});
+          "started_at_utc ASC, id ASC LIMIT ?1",
+      [bound_limit](Statement& stmt) { stmt.bind(1, bound_limit); });
 }
 
 Result<std::vector<EventRecord>> EventRepo::list_with_evidence_before(
@@ -681,7 +703,7 @@ Result<int> EventRepo::count_filtered(const EventQuery& query) const {
   if (!stepped) {
     return stepped.error();
   }
-  return has_row ? static_cast<int>(statement.value().column_int64(0)) : 0;
+  return has_row ? clamp_count_to_int(statement.value().column_int64(0)) : 0;
 }
 
 Result<std::vector<EventRecord>> EventRepo::list_started_between(std::string_view from_utc,
@@ -707,6 +729,11 @@ Result<EventStats> EventRepo::stats(int days, std::string_view now_utc) const {
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "event_repo"};
   }
+  auto transaction = db_->begin_read_transaction();
+  if (!transaction) {
+    return Error{transaction.error().code, transaction.error().message,
+                 transaction.error().context};
+  }
   EventStats stats;
   stats.since_days = std::clamp(days, 1, 366);
 
@@ -723,7 +750,7 @@ Result<EventStats> EventRepo::stats(int days, std::string_view now_utc) const {
     if (!stepped) {
       return Result<int>(stepped.error());
     }
-    return Result<int>(has_row ? static_cast<int>(statement.value().column_int64(0)) : 0);
+    return Result<int>(has_row ? clamp_count_to_int(statement.value().column_int64(0)) : 0);
   };
 
   const auto total = scalar("SELECT COUNT(*) FROM events", {});
@@ -758,7 +785,7 @@ Result<EventStats> EventRepo::stats(int days, std::string_view now_utc) const {
         break;
       }
       stats.by_severity[statement.value().column_text(0)] =
-          static_cast<int>(statement.value().column_int64(1));
+          clamp_count_to_int(statement.value().column_int64(1));
     }
   }
   {
@@ -778,7 +805,7 @@ Result<EventStats> EventRepo::stats(int days, std::string_view now_utc) const {
         break;
       }
       stats.by_rule.emplace_back(statement.value().column_text(0),
-                                 static_cast<int>(statement.value().column_int64(1)));
+                                 clamp_count_to_int(statement.value().column_int64(1)));
     }
   }
 
@@ -811,7 +838,8 @@ Result<EventStats> EventRepo::stats(int days, std::string_view now_utc) const {
       if (!has_row) {
         break;
       }
-      counts[statement.value().column_text(0)] = static_cast<int>(statement.value().column_int64(1));
+      counts[statement.value().column_text(0)] =
+          clamp_count_to_int(statement.value().column_int64(1));
     }
   }
   for (int i = 0; i < stats.since_days; ++i) {
@@ -820,6 +848,11 @@ Result<EventStats> EventRepo::stats(int days, std::string_view now_utc) const {
     const std::string date = core::format_utc_ms(day_ms).substr(0, 10);
     const auto it = counts.find(date);
     stats.by_day.emplace_back(date, it != counts.end() ? it->second : 0);
+  }
+  const Status committed = transaction.value().commit();
+  if (!committed) {
+    return Error{committed.error().code, committed.error().message,
+                 committed.error().context};
   }
   return stats;
 }

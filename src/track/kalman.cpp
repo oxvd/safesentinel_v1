@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace sentinel::track {
@@ -31,6 +33,22 @@ BoxState from_vector(const std::array<double, 8>& values) {
   return state;
 }
 
+template <std::size_t N>
+bool all_finite(const std::array<double, N>& values) {
+  for (const double value : values) {
+    if (!std::isfinite(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool state_is_finite(const BoxState& state) {
+  return std::isfinite(state.cx) && std::isfinite(state.cy) && std::isfinite(state.w) &&
+         std::isfinite(state.h) && std::isfinite(state.vcx) && std::isfinite(state.vcy) &&
+         std::isfinite(state.vw) && std::isfinite(state.vh);
+}
+
 // Inverts a 4x4 matrix with partial pivoting; returns false when singular.
 bool invert_4x4(const std::array<double, 16>& matrix, std::array<double, 16>& inverse) {
   std::array<double, 4 * 8> augmented{};
@@ -51,7 +69,7 @@ bool invert_4x4(const std::array<double, 16>& matrix, std::array<double, 16>& in
         pivot = row;
       }
     }
-    if (best < 1e-12) {
+    if (!std::isfinite(best) || best < 1e-12) {
       return false;
     }
     if (pivot != col) {
@@ -61,6 +79,9 @@ bool invert_4x4(const std::array<double, 16>& matrix, std::array<double, 16>& in
       }
     }
     const double divisor = augmented[static_cast<std::size_t>(col * 8 + col)];
+    if (!std::isfinite(divisor) || std::abs(divisor) < 1e-15) {
+      return false;
+    }
     for (int k = 0; k < 8; ++k) {
       augmented[static_cast<std::size_t>(col * 8 + k)] /= divisor;
     }
@@ -80,8 +101,11 @@ bool invert_4x4(const std::array<double, 16>& matrix, std::array<double, 16>& in
   }
   for (int row = 0; row < 4; ++row) {
     for (int col = 0; col < 4; ++col) {
-      inverse[static_cast<std::size_t>(row * 4 + col)] =
-          augmented[static_cast<std::size_t>(row * 8 + 4 + col)];
+      const double value = augmented[static_cast<std::size_t>(row * 8 + 4 + col)];
+      if (!std::isfinite(value)) {
+        return false;
+      }
+      inverse[static_cast<std::size_t>(row * 4 + col)] = value;
     }
   }
   return true;
@@ -92,6 +116,12 @@ bool invert_4x4(const std::array<double, 16>& matrix, std::array<double, 16>& in
 KalmanFilter::KalmanFilter(const BoxState& initial, float process_noise_q,
                            float measurement_noise_r)
     : state_(initial), q_(process_noise_q), r_(measurement_noise_r) {
+  if (!state_is_finite(initial)) {
+    throw std::invalid_argument("KalmanFilter initial state must be finite");
+  }
+  if (!std::isfinite(q_) || !(q_ > 0.0F) || !std::isfinite(r_) || !(r_ > 0.0F)) {
+    throw std::invalid_argument("KalmanFilter noise parameters must be finite and positive");
+  }
   covariance_.fill(0.0);
   const double r = static_cast<double>(r_);
   at(covariance_, 0, 0) = r;
@@ -106,7 +136,10 @@ KalmanFilter::KalmanFilter(const BoxState& initial, float process_noise_q,
 
 void KalmanFilter::predict(float dt_seconds) {
   const double dt = static_cast<double>(dt_seconds);
-  last_dt_ = dt_seconds;
+  if (!std::isfinite(dt) || dt < 0.0) {
+    last_dt_ = 0.0F;
+    return;
+  }
   // F = I with F[i][i+4] = dt for i in 0..3.
   std::array<double, 64> transition{};
   for (int i = 0; i < 8; ++i) {
@@ -124,7 +157,10 @@ void KalmanFilter::predict(float dt_seconds) {
     }
     predicted[static_cast<std::size_t>(row)] = sum;
   }
-  state_ = from_vector(predicted);
+  if (!all_finite(predicted)) {
+    last_dt_ = 0.0F;
+    return;
+  }
 
   // P = F P F^T + Q
   Covariance fp{};
@@ -154,15 +190,26 @@ void KalmanFilter::predict(float dt_seconds) {
   for (int i = 4; i < 8; ++i) {
     at(next, i, i) += 10.0 * q;
   }
+  if (!all_finite(next)) {
+    last_dt_ = 0.0F;
+    return;
+  }
+  state_ = from_vector(predicted);
   covariance_ = next;
+  last_dt_ = dt_seconds;
 }
 
 void KalmanFilter::update(float cx, float cy, float width, float height) {
+  if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(width) ||
+      !std::isfinite(height) || !state_is_finite(state_)) {
+    return;
+  }
   const std::array<double, 4> measurement{cx, cy, width, height};
   const auto vector = to_vector(state_);
   std::array<double, 4> residual{};
   for (int i = 0; i < 4; ++i) {
-    residual[static_cast<std::size_t>(i)] = measurement[static_cast<std::size_t>(i)] - vector[static_cast<std::size_t>(i)];
+    residual[static_cast<std::size_t>(i)] =
+        measurement[static_cast<std::size_t>(i)] - vector[static_cast<std::size_t>(i)];
   }
   // S = H P H^T + R  (H selects the first four states)
   std::array<double, 16> s{};
@@ -190,27 +237,62 @@ void KalmanFilter::update(float cx, float cy, float width, float height) {
       gain[static_cast<std::size_t>(row * 4 + col)] = sum;
     }
   }
+  if (!all_finite(gain)) {
+    return;
+  }
   std::array<double, 8> updated = vector;
   for (int row = 0; row < 8; ++row) {
     double sum = 0.0;
     for (int col = 0; col < 4; ++col) {
-      sum += gain[static_cast<std::size_t>(row * 4 + col)] * residual[static_cast<std::size_t>(col)];
+      sum += gain[static_cast<std::size_t>(row * 4 + col)] *
+             residual[static_cast<std::size_t>(col)];
     }
     updated[static_cast<std::size_t>(row)] += sum;
   }
-  state_ = from_vector(updated);
+  if (!all_finite(updated)) {
+    return;
+  }
 
-  // P = (I - K H) P
+  // Joseph-form covariance update for numerical stability and symmetry:
+  //   P = (I - K H) P (I - K H)^T + K R K^T
+  Covariance ah{};
+  for (int i = 0; i < 8; ++i) {
+    at(ah, i, i) = 1.0;
+  }
+  for (int row = 0; row < 8; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      at(ah, row, col) -= gain[static_cast<std::size_t>(row * 4 + col)];
+    }
+  }
+  Covariance ap{};
+  for (int row = 0; row < 8; ++row) {
+    for (int col = 0; col < 8; ++col) {
+      double sum = 0.0;
+      for (int k = 0; k < 8; ++k) {
+        sum += at(ah, row, k) * at(covariance_, k, col);
+      }
+      at(ap, row, col) = sum;
+    }
+  }
   Covariance next{};
   for (int row = 0; row < 8; ++row) {
     for (int col = 0; col < 8; ++col) {
-      double value = at(covariance_, row, col);
-      for (int k = 0; k < 4; ++k) {
-        value -= gain[static_cast<std::size_t>(row * 4 + k)] * at(covariance_, k, col);
+      double sum = 0.0;
+      for (int k = 0; k < 8; ++k) {
+        sum += at(ap, row, k) * at(ah, col, k);
       }
-      at(next, row, col) = value;
+      for (int k = 0; k < 4; ++k) {
+        const double k_row = gain[static_cast<std::size_t>(row * 4 + k)];
+        const double k_col = gain[static_cast<std::size_t>(col * 4 + k)];
+        sum += k_row * r * k_col;
+      }
+      at(next, row, col) = sum;
     }
   }
+  if (!all_finite(next)) {
+    return;
+  }
+  state_ = from_vector(updated);
   covariance_ = next;
 }
 

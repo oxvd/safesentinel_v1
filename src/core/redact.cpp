@@ -96,7 +96,15 @@ bool is_telegram_token_char(char c) {
 }
 
 // Matches "bot<digits>:<token>" starting at pos; returns bytes consumed or 0.
+// Requires a word boundary before "bot" so words such as "robot123:..." are
+// not false positives.
 std::size_t match_telegram_bot_token(std::string_view input, std::size_t pos) {
+  if (pos > 0) {
+    const unsigned char previous = static_cast<unsigned char>(input[pos - 1]);
+    if (std::isalnum(previous) != 0 || previous == '_') {
+      return 0;
+    }
+  }
   if (!starts_with_ci(input, pos, "bot")) {
     return 0;
   }

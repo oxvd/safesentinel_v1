@@ -97,6 +97,9 @@ struct EvidenceServiceOptions {
   // (event_id, relative clip path); the alert dispatcher enqueues clip_ready
   // follow-ups from here.
   std::function<void(const std::string& event_id, const std::string& clip_path)> on_clip_ready;
+  // Injectable UTC clock for evidence timestamps/system events (tests and
+  // deterministic replay); defaults to core::utc_now_ms().
+  std::function<std::int64_t()> now_utc_ms;
 };
 
 // Evidence Service (Sections 6.11, 8.10, 10.3):

@@ -199,3 +199,26 @@ TEST(AlertConfigTest, RejectsUnknownQuietHoursScheduleAndMalformedDocuments) {
   EXPECT_EQ(parse_alert_runtime_config(json::array(), env_from({})).error().code,
             ErrorCode::invalid_argument);
 }
+
+TEST(AlertConfigTest, RejectsMalformedQuietHoursSchedulePieces) {
+  const auto bad_config = [](auto mutate) {
+    json document = load_example();
+    document["schedules"] = json::array({json{{"id", "quiet_bad"},
+                                              {"timezone", "UTC"},
+                                              {"days", {"mon"}},
+                                              {"windows", {{{"start", "22:00"}, {"end", "05:00"}}}}}});
+    document["alert_channels"] = {
+        {"tg",
+         {{"type", "telegram"},
+          {"bot_token_secret", "t"},
+          {"chat_id", "1"},
+          {"quiet_hours_schedule", "quiet_bad"}}}};
+    mutate(document["schedules"][0]);
+    return parse_alert_runtime_config(document, env_from({}));
+  };
+  EXPECT_FALSE(bad_config([](json& s) { s["windows"][0]["end"] = "99:99"; }).ok());
+  EXPECT_FALSE(bad_config([](json& s) { s["days"].push_back("noday"); }).ok());
+  EXPECT_FALSE(bad_config([](json& s) { s["include_dates"] = "2026-01-01"; }).ok());
+  EXPECT_FALSE(bad_config([](json& s) { s["calendar_mode"] = "whatever"; }).ok());
+  EXPECT_FALSE(bad_config([](json& s) { s["full_day"] = true; s["windows"][0]["end"] = "1440"; }).ok());
+}

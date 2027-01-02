@@ -67,6 +67,10 @@ sentinel_add_unit_test(core_system_stats_test
   SOURCES unit/core/system_stats_test.cpp
   LIBRARIES sentinel::core
 )
+sentinel_add_unit_test(desktop_policy_test
+  SOURCES unit/desktop/desktop_policy_test.cpp
+  LIBRARIES sentinel::core
+)
 sentinel_add_unit_test(store_sqlite_test
   SOURCES unit/store/sqlite_test.cpp
   LIBRARIES sentinel::store

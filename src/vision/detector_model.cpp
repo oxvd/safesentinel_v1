@@ -75,20 +75,9 @@ std::string_view model_family_name(ModelFamily family) noexcept {
 }
 
 std::string DetectorModel::sha256_file_hex(const std::filesystem::path& path, std::string& error) {
-  std::ifstream stream(path, std::ios::binary | std::ios::ate);
+  std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     error = "cannot open model file '" + path.string() + "'";
-    return {};
-  }
-  const std::streamoff size = stream.tellg();
-  if (size < 0) {
-    error = "cannot determine size of model file '" + path.string() + "'";
-    return {};
-  }
-  stream.seekg(0, std::ios::beg);
-  std::vector<char> bytes(static_cast<std::size_t>(size));
-  if (size > 0 && !stream.read(bytes.data(), size)) {
-    error = "cannot read model file '" + path.string() + "'";
     return {};
   }
   const core::Status initialized = core::crypto::ensure_initialized();
@@ -96,7 +85,21 @@ std::string DetectorModel::sha256_file_hex(const std::filesystem::path& path, st
     error = "crypto initialization failed: " + initialized.error().describe();
     return {};
   }
-  return core::crypto::sha256_hex(std::string_view(bytes.data(), bytes.size()));
+  constexpr std::size_t kChunkBytes = 64U * 1024U;
+  std::vector<char> chunk(kChunkBytes);
+  core::crypto::Sha256Hasher hasher;
+  while (stream) {
+    stream.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const std::streamsize got = stream.gcount();
+    if (got > 0) {
+      hasher.update(std::string_view(chunk.data(), static_cast<std::size_t>(got)));
+    }
+    if (stream.bad() || (stream.fail() && !stream.eof())) {
+      error = "cannot read model file '" + path.string() + "'";
+      return {};
+    }
+  }
+  return hasher.final_hex();
 }
 
 core::Result<std::shared_ptr<DetectorModel>> DetectorModel::load(

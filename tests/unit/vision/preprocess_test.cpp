@@ -178,3 +178,17 @@ TEST(LetterboxPreprocessorTest, PadsWithConfiguredGrayValueAndReusesBuffer) {
   EXPECT_FLOAT_EQ(meta.pad_y, 0.0F);
   EXPECT_FLOAT_EQ(*index_nchw(second, 3, 32, 32, 0, 0, 0), 3.0F / 255.0F);
 }
+
+TEST(LetterboxPreprocessorTest, RecordsAppliedRoundedResizeScale) {
+  PreprocessSpec spec;
+  spec.input_width = 32;
+  spec.input_height = 32;
+  LetterboxPreprocessor preprocessor(spec);
+  PreprocessMeta meta;
+  // 30x18: ideal scale 32/30 -> rounded dst 32x19; actual y scale = 19/18.
+  preprocessor.preprocess(solid_bgr(30, 18, {10, 20, 30}), meta);
+  EXPECT_FLOAT_EQ(meta.scale_x, 32.0F / 30.0F);
+  EXPECT_FLOAT_EQ(meta.scale_y, 19.0F / 18.0F);
+  EXPECT_FLOAT_EQ(meta.scale, 19.0F / 18.0F);
+  EXPECT_FLOAT_EQ(meta.pad_y, 6.0F);
+}

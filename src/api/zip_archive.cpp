@@ -2,6 +2,9 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,7 +20,7 @@ constexpr std::uint16_t kDosTime = 0;
 constexpr std::uint16_t kDosDate =
     static_cast<std::uint16_t>(((2026 - 1980) << 9) | (1 << 5) | 1);
 
-std::uint32_t crc32(std::string_view data) {
+const std::array<std::uint32_t, 256>& crc_table() {
   static const std::array<std::uint32_t, 256> kTable = [] {
     std::array<std::uint32_t, 256> table{};
     for (std::uint32_t i = 0; i < 256; ++i) {
@@ -29,11 +32,19 @@ std::uint32_t crc32(std::string_view data) {
     }
     return table;
   }();
-  std::uint32_t crc = 0xFFFFFFFFU;
+  return kTable;
+}
+
+std::uint32_t crc32_update(std::uint32_t crc, std::string_view data) {
+  const auto& table = crc_table();
   for (const char ch : data) {
-    crc = kTable[(crc ^ static_cast<unsigned char>(ch)) & 0xFFU] ^ (crc >> 8U);
+    crc = table[(crc ^ static_cast<unsigned char>(ch)) & 0xFFU] ^ (crc >> 8U);
   }
-  return crc ^ 0xFFFFFFFFU;
+  return crc;
+}
+
+std::uint32_t crc32(std::string_view data) {
+  return crc32_update(0xFFFFFFFFU, data) ^ 0xFFFFFFFFU;
 }
 
 void append_u16(std::string& out, std::uint16_t value) {
@@ -158,6 +169,220 @@ std::string build_zip(const std::vector<ZipEntry>& entries) {
   append_u32(out, static_cast<std::uint32_t>(central_offset));
   append_u16(out, 0);
   return out;
+}
+
+core::Result<std::uint64_t> build_zip_file(const std::filesystem::path& output_path,
+                                           const std::vector<ZipSource>& sources) {
+  if (output_path.empty()) {
+    return core::Error{core::ErrorCode::invalid_argument, "zip output path must not be empty",
+                       "zip"};
+  }
+  if (sources.size() > 0xFFFFU) {
+    return core::Error{core::ErrorCode::invalid_argument, "too many zip entries", "zip"};
+  }
+  std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
+  const auto fail = [&out, &output_path](core::ErrorCode code, std::string message,
+                                         std::string context) {
+    out.close();
+    std::error_code ec;
+    std::filesystem::remove(output_path, ec);
+    return core::Result<std::uint64_t>::failure(code, std::move(message), std::move(context));
+  };
+  if (!out) {
+    return fail(core::ErrorCode::io_error, "cannot open zip output file", "zip");
+  }
+  std::array<char, 64U * 1024U> buffer{};
+  struct CentralRecord {
+    std::string name;
+    std::uint32_t crc = 0;
+    std::uint32_t size = 0;
+    std::uint32_t offset = 0;
+  };
+  std::vector<CentralRecord> records;
+  records.reserve(sources.size());
+  std::uint64_t offset = 0;
+  const auto write_raw = [&out, &offset](std::string_view bytes) {
+    if (!bytes.empty()) {
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      if (!out) {
+        return false;
+      }
+      offset += bytes.size();
+    }
+    return true;
+  };
+  // Computes CRC and size for a file source in bounded chunks.
+  const auto scan_file = [&buffer](const std::filesystem::path& path, std::uint32_t& crc_out,
+                                   std::uint32_t& size_out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      return false;
+    }
+    std::uint32_t crc = 0xFFFFFFFFU;
+    std::uint64_t size = 0;
+    for (;;) {
+      in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+      const std::streamsize got = in.gcount();
+      if (got > 0) {
+        crc = crc32_update(crc, std::string_view(buffer.data(), static_cast<std::size_t>(got)));
+        size += static_cast<std::uint64_t>(got);
+        if (size > std::numeric_limits<std::uint32_t>::max()) {
+          return false;
+        }
+      }
+      if (in.bad() || (in.fail() && !in.eof())) {
+        return false;
+      }
+      if (!in) {
+        break;
+      }
+    }
+    crc_out = crc ^ 0xFFFFFFFFU;
+    size_out = static_cast<std::uint32_t>(size);
+    return true;
+  };
+
+  for (const ZipSource& source : sources) {
+    if (!safe_entry_name(source.name)) {
+      return fail(core::ErrorCode::invalid_argument,
+                  "zip entry name is empty or unsafe", "zip");
+    }
+    if (source.name.size() > 0xFFFFU) {
+      return fail(core::ErrorCode::invalid_argument, "zip entry name is too long", "zip");
+    }
+    const bool from_file = !source.file_path.empty();
+    std::uint32_t crc = 0;
+    std::uint32_t size = 0;
+    if (from_file) {
+      if (!scan_file(source.file_path, crc, size)) {
+        return fail(core::ErrorCode::io_error,
+                    "cannot read zip source file '" + source.file_path.string() + "'", "zip");
+      }
+    } else {
+      if (source.data.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return fail(core::ErrorCode::invalid_argument, "zip entry is too large", "zip");
+      }
+      crc = crc32(source.data);
+      size = static_cast<std::uint32_t>(source.data.size());
+    }
+    if (offset > std::numeric_limits<std::uint32_t>::max()) {
+      return fail(core::ErrorCode::invalid_argument, "zip archive is too large", "zip");
+    }
+    CentralRecord record;
+    record.name = source.name;
+    record.crc = crc;
+    record.size = size;
+    record.offset = static_cast<std::uint32_t>(offset);
+    records.push_back(std::move(record));
+
+    std::string header;
+    header.reserve(30U + source.name.size());
+    append_u32(header, kLocalHeaderSignature);
+    append_u16(header, 20);
+    append_u16(header, 0x0800);
+    append_u16(header, 0);
+    append_u16(header, kDosTime);
+    append_u16(header, kDosDate);
+    append_u32(header, crc);
+    append_u32(header, size);
+    append_u32(header, size);
+    append_u16(header, static_cast<std::uint16_t>(source.name.size()));
+    append_u16(header, 0);
+    header += source.name;
+    if (!write_raw(header)) {
+      return fail(core::ErrorCode::io_error, "cannot write zip local header", "zip");
+    }
+    if (!from_file) {
+      if (!write_raw(source.data)) {
+        return fail(core::ErrorCode::io_error, "cannot write zip entry data", "zip");
+      }
+      continue;
+    }
+    std::ifstream in(source.file_path, std::ios::binary);
+    if (!in) {
+      return fail(core::ErrorCode::io_error,
+                  "cannot reopen zip source file '" + source.file_path.string() + "'", "zip");
+    }
+    std::uint32_t verify_crc = 0xFFFFFFFFU;
+    std::uint64_t copied = 0;
+    for (;;) {
+      in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+      const std::streamsize got = in.gcount();
+      if (got > 0) {
+        const std::string_view chunk(buffer.data(), static_cast<std::size_t>(got));
+        verify_crc = crc32_update(verify_crc, chunk);
+        copied += static_cast<std::uint64_t>(got);
+        if (copied > size || !write_raw(chunk)) {
+          return fail(core::ErrorCode::io_error, "zip source changed while archiving", "zip");
+        }
+      }
+      if (in.bad() || (in.fail() && !in.eof())) {
+        return fail(core::ErrorCode::io_error, "cannot stream zip source file", "zip");
+      }
+      if (!in) {
+        break;
+      }
+    }
+    if (copied != size || (verify_crc ^ 0xFFFFFFFFU) != crc) {
+      return fail(core::ErrorCode::io_error, "zip source changed while archiving", "zip");
+    }
+  }
+
+  if (offset > std::numeric_limits<std::uint32_t>::max()) {
+    return fail(core::ErrorCode::invalid_argument, "zip archive is too large", "zip");
+  }
+  const std::uint32_t central_offset = static_cast<std::uint32_t>(offset);
+  for (const CentralRecord& record : records) {
+    std::string header;
+    header.reserve(46U + record.name.size());
+    append_u32(header, kCentralHeaderSignature);
+    append_u16(header, 20);
+    append_u16(header, 20);
+    append_u16(header, 0x0800);
+    append_u16(header, 0);
+    append_u16(header, kDosTime);
+    append_u16(header, kDosDate);
+    append_u32(header, record.crc);
+    append_u32(header, record.size);
+    append_u32(header, record.size);
+    append_u16(header, static_cast<std::uint16_t>(record.name.size()));
+    append_u16(header, 0);
+    append_u16(header, 0);
+    append_u16(header, 0);
+    append_u16(header, 0);
+    append_u32(header, 0);
+    append_u32(header, record.offset);
+    header += record.name;
+    if (!write_raw(header)) {
+      return fail(core::ErrorCode::io_error, "cannot write zip central directory", "zip");
+    }
+  }
+  if (offset - central_offset > std::numeric_limits<std::uint32_t>::max() ||
+      offset > std::numeric_limits<std::uint32_t>::max()) {
+    return fail(core::ErrorCode::invalid_argument, "zip archive is too large", "zip");
+  }
+  std::string tail;
+  tail.reserve(22);
+  append_u32(tail, kEndOfCentralDirectorySignature);
+  append_u16(tail, 0);
+  append_u16(tail, 0);
+  append_u16(tail, static_cast<std::uint16_t>(records.size()));
+  append_u16(tail, static_cast<std::uint16_t>(records.size()));
+  append_u32(tail, static_cast<std::uint32_t>(offset - central_offset));
+  append_u32(tail, central_offset);
+  append_u16(tail, 0);
+  if (!write_raw(tail)) {
+    return fail(core::ErrorCode::io_error, "cannot write zip trailer", "zip");
+  }
+  out.flush();
+  if (!out.good()) {
+    return fail(core::ErrorCode::io_error, "cannot flush zip archive", "zip");
+  }
+  out.close();
+  if (!out) {
+    return fail(core::ErrorCode::io_error, "cannot close zip archive", "zip");
+  }
+  return offset;
 }
 
 core::Result<std::vector<ZipEntry>> read_zip(std::string_view bytes) {

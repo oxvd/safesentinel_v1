@@ -17,8 +17,12 @@ struct WebViewCallbacks {
   // request as handled; the shell decides whether to open an app window or the
   // system browser.
   std::function<void(const std::wstring& uri, bool user_initiated)> new_window_requested;
-  // JSON text posted by the page through window.chrome.webview.postMessage().
-  std::function<void(const std::string& json)> web_message_received;
+  // Return false to cancel a top-level/frame navigation request.
+  std::function<bool(const std::wstring& uri, bool user_initiated)> navigation_starting;
+  // JSON text posted by the page through window.chrome.webview.postMessage(),
+  // together with the source URI reported by WebView2 for origin checks.
+  std::function<void(const std::string& json, const std::wstring& source_uri)>
+      web_message_received;
   std::function<void(int process_failed_kind)> process_failed;
   std::function<void()> window_close_requested;
   // Return true to consume the key before the page sees it (kiosk shortcuts).

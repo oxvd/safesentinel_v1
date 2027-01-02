@@ -399,14 +399,22 @@ struct AlertDispatcher::Impl {
     const std::int64_t now_ms = now_utc();
     const std::string now_utc_text = core::format_utc_ms(now_ms);
     const std::string lease_until_text = core::format_utc_ms(now_ms + kClaimLeaseMs);
+    const auto config = current_config();
+    std::vector<std::string> excluded_channels;
+    if (now_mono() < telegram_next_mono_ms.load(std::memory_order_relaxed)) {
+      for (const AlertChannelConfig& channel : config->channels) {
+        if (channel.type == ChannelType::telegram) {
+          excluded_channels.push_back(channel.id);
+        }
+      }
+    }
     const auto due = options.alert_repo->claim_due(claim_owner, now_utc_text, lease_until_text,
-                                                   options.batch_size);
+                                                   options.batch_size, excluded_channels);
     if (!due) {
       log_warn("cannot poll alert outbox", {{"detail", due.error().describe()}});
       return 0;
     }
     int attempted = 0;
-    const auto config = current_config();
     const auto release_claims_from = [&](std::size_t from) {
       for (std::size_t j = from; j < due.value().size(); ++j) {
         const Status released =

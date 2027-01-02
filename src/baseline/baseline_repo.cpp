@@ -439,6 +439,18 @@ Result<int> BaselineRepo::prune_windows_before(std::string_view utc) const {
                             {utc});
 }
 
+Result<int> BaselineRepo::prune_orphan_windows() const {
+  if (!db_->is_open()) {
+    return db_result_error("database connection is not open");
+  }
+  return delete_with_params(
+      *db_,
+      "DELETE FROM baseline_windows WHERE NOT EXISTS ("
+      "SELECT 1 FROM baseline_meta m WHERE m.camera_id = baseline_windows.camera_id "
+      "AND m.zone_id = baseline_windows.zone_id AND m.class_name = baseline_windows.class_name)",
+      {});
+}
+
 Result<int> BaselineRepo::prune_stats_before(std::string_view utc) const {
   if (!db_->is_open()) {
     return db_result_error("database connection is not open");

@@ -382,3 +382,26 @@ TEST(AlertRepoTest, ClaimsDueRowsAtomicallyWithLeaseAndClearsClaim) {
   EXPECT_EQ(requeued.value()->attempts, 0);
   EXPECT_FALSE(requeued.value()->claimed_by.has_value());
 }
+
+TEST(AlertRepoTest, LongListQueriesAreClampedToBoundedLimits) {
+  TempDbPath db_path("alert_bounds");
+  Database db = open_migrated(db_path);
+  EventRepo events(db);
+  AlertRepo repo(db);
+  insert_event(events, "evt_bounds", "cam1", "r1");
+  for (int i = 0; i < 1005; ++i) {
+    ASSERT_TRUE(repo.enqueue(make_alert("evt_bounds", "ch_" + std::to_string(i))).ok());
+  }
+  const auto recent_huge = repo.list_recent(1000000);
+  ASSERT_TRUE(recent_huge.ok());
+  EXPECT_EQ(recent_huge.value().size(), 1000U);
+  const auto filtered_huge = repo.list_filtered(std::nullopt, std::nullopt, 1000000);
+  ASSERT_TRUE(filtered_huge.ok());
+  EXPECT_EQ(filtered_huge.value().size(), 1000U);
+  const auto recent_zero = repo.list_recent(0);
+  ASSERT_TRUE(recent_zero.ok());
+  EXPECT_EQ(recent_zero.value().size(), 1U);
+  const auto filtered_zero = repo.list_filtered("pending", std::nullopt, 0);
+  ASSERT_TRUE(filtered_zero.ok());
+  EXPECT_EQ(filtered_zero.value().size(), 1U);
+}

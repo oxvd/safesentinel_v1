@@ -73,11 +73,17 @@ TEST(GeometryTest, DetectLineCrossingDirectionAndBounds) {
   // Crossing the extended line outside the gate segment does not count.
   EXPECT_EQ(detect_line_crossing(gate, Vec2{0.4, 2.0}, Vec2{0.6, 2.0}),
             LineCrossingKind::none);
-  // Starting on the line does not count; arriving on it counts once.
+  // Touching or ending on the line is not a crossing; only strict opposite
+  // sides count.
   EXPECT_EQ(detect_line_crossing(gate, Vec2{0.5, 0.5}, Vec2{0.6, 0.5}),
             LineCrossingKind::none);
   EXPECT_EQ(detect_line_crossing(gate, Vec2{0.4, 0.5}, Vec2{0.5, 0.5}),
-            LineCrossingKind::positive_to_negative);
+            LineCrossingKind::none);
+  EXPECT_EQ(detect_line_crossing(gate, Vec2{0.4, 0.5}, Vec2{0.45, 0.5}),
+            LineCrossingKind::none);
+  // Moving along the line is not a crossing.
+  EXPECT_EQ(detect_line_crossing(gate, Vec2{0.5, 0.2}, Vec2{0.5, 0.8}),
+            LineCrossingKind::none);
 }
 
 TEST(GeometryTest, DirectionVectorToleranceChecks) {

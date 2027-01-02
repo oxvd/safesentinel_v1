@@ -10,6 +10,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "geom/polygon.hpp"
@@ -746,3 +747,210 @@ TEST(BaselineServiceTest, DailyDriftKeepsActiveInMemoryGroupInSync) {
 }
 
 }  // namespace
+
+TEST(BaselineServiceTest, InvalidTimezonesAreRejectedInsteadOfFallingBackToUtc) {
+  TempDb temp("invalid_tz");
+  BaselineConfig config = default_config();
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  camera.timezone = "Mars/Phobos";
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineService service(make_service_options(temp.db(), camera, &now_ms));
+  ASSERT_TRUE(service.start().ok());
+  EXPECT_TRUE(service.commit_window(make_observation("bay", hash, kEpochMs, 3),
+                                    kEpochMs + kMinuteMs)
+                  .empty());
+  service.flush();
+  BaselineRepo repo(temp.db());
+  EXPECT_TRUE(repo.list_stats("cam_1", "bay", "person", hash).value().empty());
+  EXPECT_FALSE(repo.get_meta("cam_1", "bay", "person", hash).value().has_value());
+  const BaselineCoverageReport report = service.coverage();
+  ASSERT_EQ(report.entries.size(), 1U);
+  EXPECT_EQ(report.entries[0].buckets, 0);
+  service.stop();
+
+  // With no per-camera profiles, an invalid global site timezone is also
+  // rejected rather than silently interpreted as UTC.
+  BaselineServiceOptions options;
+  options.db = &temp.db();
+  options.site_timezone = "Not/AZone";
+  options.config = config;
+  options.background = false;
+  options.now_utc_ms = [&now_ms] { return now_ms; };
+  BaselineService global(std::move(options));
+  ASSERT_TRUE(global.start().ok());
+  EXPECT_TRUE(global.commit_window(make_observation("cam_1", hash, kEpochMs, 3),
+                                   kEpochMs + kMinuteMs)
+                  .empty());
+  global.stop();
+}
+
+TEST(BaselineServiceTest, UnknownCameraIsRejectedWhenProfilesAreConfigured) {
+  TempDb temp("unknown_cam");
+  BaselineConfig config = default_config();
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineService service(make_service_options(temp.db(), camera, &now_ms));
+  ASSERT_TRUE(service.start().ok());
+  BaselineWindowObservation obs = make_observation("bay", hash, kEpochMs, 3);
+  obs.camera_id = "ghost_cam";
+  EXPECT_TRUE(service.commit_window(obs, kEpochMs + kMinuteMs).empty());
+  service.flush();
+  BaselineRepo repo(temp.db());
+  EXPECT_TRUE(repo.list_meta().value().empty());
+  EXPECT_TRUE(repo.list_stats("ghost_cam", "bay", "person", hash).value().empty());
+  service.stop();
+}
+
+TEST(BaselineServiceTest, PendingWindowsAreBoundedUnderPersistentDbFailure) {
+  TempDb temp("pending_cap");
+  BaselineConfig config = default_config();
+  config.warmup_days = 0;
+  config.min_samples_per_bucket = 1;
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineServiceOptions options = make_service_options(temp.db(), camera, &now_ms);
+  options.max_pending_windows = 4;
+  BaselineService service(std::move(options));
+  ASSERT_TRUE(service.start().ok());
+
+  ASSERT_TRUE(
+      temp.db()
+          .exec("CREATE TRIGGER fail_stats_ins BEFORE INSERT ON stats_hourly BEGIN "
+                "SELECT RAISE(ABORT, 'injected'); END;")
+          .ok());
+  ASSERT_TRUE(
+      temp.db()
+          .exec("CREATE TRIGGER fail_stats_upd BEFORE UPDATE ON stats_hourly BEGIN "
+                "SELECT RAISE(ABORT, 'injected'); END;")
+          .ok());
+  ASSERT_TRUE(
+      temp.db()
+          .exec("CREATE TRIGGER fail_win_ins BEFORE INSERT ON baseline_windows BEGIN "
+                "SELECT RAISE(ABORT, 'injected'); END;")
+          .ok());
+  // Trigger the initial pending buffer as if flushes had been failing.
+  for (int minute = 0; minute < 10; ++minute) {
+    const std::int64_t start = kEpochMs + static_cast<std::int64_t>(minute) * kMinuteMs;
+    const auto evaluations =
+        service.commit_window(make_observation("bay", hash, start, 2), start + kMinuteMs);
+    ASSERT_EQ(evaluations.size(), 3U);
+  }
+  ASSERT_TRUE(temp.db()
+                  .exec("DROP TRIGGER fail_stats_ins; DROP TRIGGER fail_stats_upd; "
+                        "DROP TRIGGER fail_win_ins;")
+                  .ok());
+  service.flush();
+  BaselineRepo repo(temp.db());
+  const auto windows = repo.list_windows("cam_1", "bay", "person", "2000-01-01T00:00:00.000Z",
+                                         "2100-01-01T00:00:00.000Z");
+  ASSERT_TRUE(windows.ok());
+  ASSERT_EQ(windows.value().size(), 4U);
+  // Oldest rows were dropped; the newest four minutes survive.
+  EXPECT_EQ(windows.value().front().window_start_utc, "2026-01-01T00:06:00.000Z");
+  EXPECT_EQ(windows.value().back().window_start_utc, "2026-01-01T00:09:00.000Z");
+  service.stop();
+}
+
+TEST(BaselineServiceTest, CoverageDoesNotForceSynchronousFlush) {
+  TempDb temp("coverage_no_flush");
+  BaselineConfig config = default_config();
+  config.warmup_days = 0;
+  config.min_samples_per_bucket = 1;
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  const std::string hash = camera.zones[0].zone_hash;
+  std::int64_t now_ms = kEpochMs;
+  BaselineService service(make_service_options(temp.db(), camera, &now_ms));
+  ASSERT_TRUE(service.start().ok());
+  ASSERT_EQ(service
+                .commit_window(make_observation("bay", hash, kEpochMs, 3),
+                               kEpochMs + kMinuteMs)
+                .size(),
+            3U);
+  BaselineRepo repo(temp.db());
+  ASSERT_TRUE(repo.list_stats("cam_1", "bay", "person", hash).ok());
+  EXPECT_TRUE(repo.list_stats("cam_1", "bay", "person", hash).value().empty());
+  const BaselineCoverageReport report = service.coverage();
+  ASSERT_EQ(report.entries.size(), 1U);
+  EXPECT_EQ(report.entries[0].buckets, 1);
+  EXPECT_EQ(report.entries[0].samples, 1U);
+  // Reading coverage must not have persisted the dirty in-memory rows.
+  EXPECT_TRUE(repo.list_stats("cam_1", "bay", "person", hash).value().empty());
+  service.flush();
+  EXPECT_EQ(repo.list_stats("cam_1", "bay", "person", hash).value().size(), 1U);
+  service.stop();
+}
+
+TEST(BaselineServiceTest, OrphanWindowsArePrunedWhenMetadataIsGone) {
+  TempDb temp("orphan_windows");
+  BaselineRepo repo(temp.db());
+  BaselineMetaRow kept_meta;
+  kept_meta.camera_id = "cam_1";
+  kept_meta.zone_id = "bay";
+  kept_meta.class_name = "person";
+  kept_meta.zone_hash = "hash00000001";
+  kept_meta.first_seen_utc = "2026-01-01T00:00:00.000Z";
+  ASSERT_TRUE(repo.upsert_meta(kept_meta).ok());
+  ASSERT_TRUE(repo
+                  .insert_window(BaselineWindowRow{"cam_1", "bay", "person",
+                                                   "2026-01-01T00:00:00.000Z", 2, 0.0, 0.01})
+                  .ok());
+  ASSERT_TRUE(repo
+                  .insert_window(BaselineWindowRow{"cam_1", "bay", "person",
+                                                   "2026-01-01T00:01:00.000Z", 3, 0.0, 0.01})
+                  .ok());
+  ASSERT_TRUE(repo
+                  .insert_window(BaselineWindowRow{"ghost", "bay", "person",
+                                                   "2026-01-01T00:00:00.000Z", 4, 0.0, 0.01})
+                  .ok());
+  std::int64_t now_ms = kEpochMs + kMinuteMs;  // 00:01 UTC (before drift hour)
+  BaselineServiceOptions options;
+  options.db = &temp.db();
+  options.site_timezone = "UTC";
+  options.background = false;
+  options.now_utc_ms = [&now_ms] { return now_ms; };
+  BaselineService service(std::move(options));
+  ASSERT_TRUE(service.start().ok());
+  service.run_maintenance(now_ms);
+  service.stop();
+
+  const auto kept = repo.list_windows("cam_1", "bay", "person", "2000-01-01T00:00:00.000Z",
+                                      "2100-01-01T00:00:00.000Z");
+  ASSERT_TRUE(kept.ok());
+  EXPECT_EQ(kept.value().size(), 2U);
+  const auto orphan = repo.list_windows("ghost", "bay", "person", "2000-01-01T00:00:00.000Z",
+                                        "2100-01-01T00:00:00.000Z");
+  ASSERT_TRUE(orphan.ok());
+  EXPECT_TRUE(orphan.value().empty());
+}
+
+TEST(BaselineServiceTest, ConcurrentStartStopIsSerializedSafely) {
+  TempDb temp("lifecycle");
+  BaselineConfig config = default_config();
+  BaselineCameraConfig camera = make_camera(config, bay_polygon());
+  std::int64_t now_ms = kEpochMs;
+  BaselineServiceOptions options = make_service_options(temp.db(), camera, &now_ms);
+  options.background = true;
+  options.flush_interval_ms = 10;
+  options.maintenance_interval_ms = 1000;
+  BaselineService service(std::move(options));
+  auto worker = [&service] {
+    for (int i = 0; i < 25; ++i) {
+      EXPECT_TRUE(service.start().ok());
+      service.flush();
+    }
+  };
+  std::thread first(worker);
+  std::thread second([&service] {
+    for (int i = 0; i < 25; ++i) {
+      service.flush();
+      service.stop();
+    }
+  });
+  first.join();
+  second.join();
+  EXPECT_TRUE(service.start().ok());
+  service.stop();
+}

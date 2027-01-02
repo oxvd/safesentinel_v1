@@ -58,10 +58,14 @@ class AlertRepo {
   // Atomically claims up to `limit` due, unclaimed/expired-lease rows for
   // `owner_id` until `lease_until_utc`. Multiple concurrent senders receive
   // disjoint rows; a crashed sender's lease expires for later reclaim.
+  // `excluded_channel_ids` lets callers skip temporarily rate-limited channels
+  // (e.g. Telegram) so other due rows are not head-of-line blocked.
   Result<std::vector<AlertRecord>> claim_due(std::string_view owner_id,
                                              std::string_view now_utc,
                                              std::string_view lease_until_utc,
-                                             std::size_t limit = 16) const;
+                                             std::size_t limit = 16,
+                                             const std::vector<std::string>& excluded_channel_ids = {})
+      const;
   // Releases a claim without changing delivery status (e.g. rate-limit skip).
   Status release_claim(std::int64_t id, std::string_view updated_at_utc) const;
   Result<std::optional<AlertRecord>> get(std::int64_t id) const;

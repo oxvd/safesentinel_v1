@@ -306,6 +306,42 @@ Result<std::vector<std::uint8_t>> from_hex(std::string_view hex) {
   return out;
 }
 
+struct Sha256Hasher::Impl {
+  crypto_hash_sha256_state state{};
+};
+
+Sha256Hasher::Sha256Hasher() : impl_(std::make_unique<Impl>()) {
+  (void)ensure_initialized();
+  crypto_hash_sha256_init(&impl_->state);
+}
+
+Sha256Hasher::~Sha256Hasher() = default;
+Sha256Hasher::Sha256Hasher(Sha256Hasher&&) noexcept = default;
+Sha256Hasher& Sha256Hasher::operator=(Sha256Hasher&&) noexcept = default;
+
+void Sha256Hasher::update(std::span<const std::uint8_t> data) {
+  if (!impl_ || data.empty()) {
+    return;
+  }
+  crypto_hash_sha256_update(&impl_->state, data_or_dummy(data),
+                            static_cast<unsigned long long>(data.size()));
+}
+
+void Sha256Hasher::update(std::string_view data) {
+  update(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data.data()),
+                                       data.size()));
+}
+
+std::string Sha256Hasher::final_hex() {
+  std::array<std::uint8_t, kSha256Bytes> digest{};
+  if (impl_) {
+    crypto_hash_sha256_state state = impl_->state;
+    crypto_hash_sha256_final(&state, digest.data());
+    crypto_hash_sha256_init(&impl_->state);
+  }
+  return to_hex(digest);
+}
+
 std::string sha256_hex(std::span<const std::uint8_t> data) {
   std::array<std::uint8_t, kSha256Bytes> digest{};
   crypto_hash_sha256(digest.data(), data_or_dummy(data),

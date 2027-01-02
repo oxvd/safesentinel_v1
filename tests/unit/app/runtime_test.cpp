@@ -261,7 +261,7 @@ TEST_F(RuntimeTest, StartsRunsFileCameraAndStopsCleanly) {
   EXPECT_TRUE(reopened.value().quick_check().ok());
   auto schema_version = sentinel::store::current_schema_version(reopened.value());
   ASSERT_TRUE(schema_version.ok()) << schema_version.error().describe();
-  EXPECT_EQ(schema_version.value(), 3);
+  EXPECT_EQ(schema_version.value(), 4);
   (void)reopened.value().close();
 
   // Structured lifecycle logs (Section 6.16).

@@ -1,5 +1,6 @@
 #include "vision/privacy_mask.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -27,10 +28,24 @@ void apply_privacy_masks(cv::Mat& bgr, const std::vector<PrivacyMaskDefinition>&
     }
     std::vector<cv::Point> points;
     points.reserve(mask.polygon.size());
+    bool valid = true;
     for (const geom::Point& point : mask.polygon) {
-      const int px = static_cast<int>(std::lround(static_cast<double>(point.x) * bgr.cols));
-      const int py = static_cast<int>(std::lround(static_cast<double>(point.y) * bgr.rows));
-      points.emplace_back(px, py);
+      if (!std::isfinite(point.x) || !std::isfinite(point.y)) {
+        valid = false;
+        break;
+      }
+      const double nx = std::clamp(static_cast<double>(point.x), 0.0, 1.0);
+      const double ny = std::clamp(static_cast<double>(point.y), 0.0, 1.0);
+      const long long px =
+          std::clamp(std::llround(nx * static_cast<double>(bgr.cols)), 0LL,
+                     static_cast<long long>(bgr.cols));
+      const long long py =
+          std::clamp(std::llround(ny * static_cast<double>(bgr.rows)), 0LL,
+                     static_cast<long long>(bgr.rows));
+      points.emplace_back(static_cast<int>(px), static_cast<int>(py));
+    }
+    if (!valid) {
+      continue;
     }
     const std::vector<std::vector<cv::Point>> polygons{points};
     cv::fillPoly(bgr, polygons, cv::Scalar::all(0), cv::LINE_8);

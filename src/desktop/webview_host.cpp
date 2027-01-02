@@ -410,6 +410,34 @@ struct WebViewHost::Impl {
       handler->Release();
     }
     {
+      auto* handler = new ComCallback<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2*,
+                                      ICoreWebView2NavigationStartingEventArgs*>(
+          IID_ICoreWebView2NavigationStartingEventHandler,
+          [state](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            if (state->closing || args == nullptr) {
+              return S_OK;
+            }
+            LPWSTR raw_uri = nullptr;
+            std::wstring uri;
+            if (SUCCEEDED(args->get_Uri(&raw_uri))) {
+              uri = take_com_string(raw_uri);
+            }
+            BOOL user_initiated = FALSE;
+            args->get_IsUserInitiated(&user_initiated);
+            const bool allowed =
+                state->callbacks.navigation_starting
+                    ? state->callbacks.navigation_starting(uri, user_initiated != FALSE)
+                    : false;
+            if (!allowed) {
+              args->put_Cancel(TRUE);
+            }
+            return S_OK;
+          });
+      EventRegistrationToken token{};
+      webview->add_NavigationStarting(handler, &token);
+      handler->Release();
+    }
+    {
       auto* handler = new ComCallback<ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2*,
                                       ICoreWebView2NewWindowRequestedEventArgs*>(
           IID_ICoreWebView2NewWindowRequestedEventHandler,
@@ -447,8 +475,13 @@ struct WebViewHost::Impl {
             if (SUCCEEDED(args->get_WebMessageAsJson(&raw))) {
               message = narrow(take_com_string(raw));
             }
+            LPWSTR raw_source = nullptr;
+            std::wstring source_uri;
+            if (SUCCEEDED(args->get_Source(&raw_source))) {
+              source_uri = take_com_string(raw_source);
+            }
             if (!message.empty() && state->callbacks.web_message_received) {
-              state->callbacks.web_message_received(message);
+              state->callbacks.web_message_received(message, source_uri);
             }
             return S_OK;
           });

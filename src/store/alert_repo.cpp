@@ -81,62 +81,78 @@ Result<AlertEnqueueResult> AlertRepo::enqueue(const AlertRecord& record) const {
                  "timestamps",
                  "alert_repo"};
   }
-  Result<Statement> statement = db_->prepare(
-      "INSERT INTO alerts(event_id, channel_id, purpose, idempotency_key, destination, "
-      "payload_summary, status, attempts, max_attempts, next_attempt_at_utc, last_error, "
-      "http_status, created_at_utc, sent_at_utc, updated_at_utc) "
-      "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) "
-      "ON CONFLICT(idempotency_key) DO NOTHING RETURNING id");
-  if (!statement) {
-    return statement.error();
-  }
-  Statement& stmt = statement.value();
-  stmt.bind(1, record.event_id);
-  stmt.bind(2, record.channel_id);
-  stmt.bind(3, record.purpose);
-  stmt.bind(4, record.idempotency_key);
-  bind_optional_text(stmt, 5, record.destination);
-  bind_optional_text(stmt, 6, record.payload_summary);
-  stmt.bind(7, record.status);
-  stmt.bind(8, static_cast<std::int64_t>(record.attempts));
-  stmt.bind(9, static_cast<std::int64_t>(record.max_attempts));
-  bind_optional_text(stmt, 10, record.next_attempt_at_utc);
-  bind_optional_text(stmt, 11, record.last_error);
-  if (record.http_status.has_value()) {
-    stmt.bind(12, static_cast<std::int64_t>(*record.http_status));
-  } else {
-    stmt.bind_null(12);
-  }
-  stmt.bind(13, record.created_at_utc);
-  bind_optional_text(stmt, 14, record.sent_at_utc);
-  stmt.bind(15, record.updated_at_utc);
-  bool has_row = false;
-  Status stepped = stmt.step(has_row);
-  if (!stepped) {
-    return stepped.error();
+  auto transaction = db_->begin_transaction();
+  if (!transaction) {
+    return Error{transaction.error().code, transaction.error().message,
+                 transaction.error().context};
   }
   AlertEnqueueResult result;
-  if (has_row) {
-    result.id = stmt.column_int64(0);
-    result.inserted = true;
-    return result;
+  {
+    Result<Statement> statement = db_->prepare(
+        "INSERT INTO alerts(event_id, channel_id, purpose, idempotency_key, destination, "
+        "payload_summary, status, attempts, max_attempts, next_attempt_at_utc, last_error, "
+        "http_status, created_at_utc, sent_at_utc, updated_at_utc) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) "
+        "ON CONFLICT(idempotency_key) DO NOTHING RETURNING id");
+    if (!statement) {
+      return statement.error();
+    }
+    Statement& stmt = statement.value();
+    stmt.bind(1, record.event_id);
+    stmt.bind(2, record.channel_id);
+    stmt.bind(3, record.purpose);
+    stmt.bind(4, record.idempotency_key);
+    bind_optional_text(stmt, 5, record.destination);
+    bind_optional_text(stmt, 6, record.payload_summary);
+    stmt.bind(7, record.status);
+    stmt.bind(8, static_cast<std::int64_t>(record.attempts));
+    stmt.bind(9, static_cast<std::int64_t>(record.max_attempts));
+    bind_optional_text(stmt, 10, record.next_attempt_at_utc);
+    bind_optional_text(stmt, 11, record.last_error);
+    if (record.http_status.has_value()) {
+      stmt.bind(12, static_cast<std::int64_t>(*record.http_status));
+    } else {
+      stmt.bind_null(12);
+    }
+    stmt.bind(13, record.created_at_utc);
+    bind_optional_text(stmt, 14, record.sent_at_utc);
+    stmt.bind(15, record.updated_at_utc);
+    bool has_row = false;
+    Status stepped = stmt.step(has_row);
+    if (!stepped) {
+      return stepped.error();
+    }
+    if (has_row) {
+      result.id = stmt.column_int64(0);
+      result.inserted = true;
+    } else {
+      // Idempotency key already exists: return the existing row id. The
+      // write transaction prevents a concurrent delete from racing this
+      // fallback lookup.
+      Result<Statement> existing =
+          db_->prepare("SELECT id FROM alerts WHERE idempotency_key = ?1");
+      if (!existing) {
+        return existing.error();
+      }
+      existing.value().bind(1, record.idempotency_key);
+      bool existing_row = false;
+      Status existing_step = existing.value().step(existing_row);
+      if (!existing_step) {
+        return existing_step.error();
+      }
+      if (!existing_row) {
+        return Error{ErrorCode::conflict,
+                     "alert idempotency row disappeared during enqueue", "alert_repo"};
+      }
+      result.id = existing.value().column_int64(0);
+      result.inserted = false;
+    }
   }
-  // Idempotency key already exists: return the existing row id.
-  Result<Statement> existing =
-      db_->prepare("SELECT id FROM alerts WHERE idempotency_key = ?1");
-  if (!existing) {
-    return existing.error();
+  const Status committed = transaction.value().commit();
+  if (!committed) {
+    return Error{committed.error().code, committed.error().message,
+                 committed.error().context};
   }
-  existing.value().bind(1, record.idempotency_key);
-  bool existing_row = false;
-  Status existing_step = existing.value().step(existing_row);
-  if (!existing_step) {
-    return existing_step.error();
-  }
-  if (existing_row) {
-    result.id = existing.value().column_int64(0);
-  }
-  result.inserted = false;
   return result;
 }
 
@@ -172,10 +188,9 @@ Result<std::vector<AlertRecord>> AlertRepo::list_due(std::string_view now_utc,
   return records;
 }
 
-Result<std::vector<AlertRecord>> AlertRepo::claim_due(std::string_view owner_id,
-                                                      std::string_view now_utc,
-                                                      std::string_view lease_until_utc,
-                                                      std::size_t limit) const {
+Result<std::vector<AlertRecord>> AlertRepo::claim_due(
+    std::string_view owner_id, std::string_view now_utc, std::string_view lease_until_utc,
+    std::size_t limit, const std::vector<std::string>& excluded_channel_ids) const {
   if (!db_->is_open()) {
     return Error{ErrorCode::db_error, "database connection is not open", "alert_repo"};
   }
@@ -184,15 +199,25 @@ Result<std::vector<AlertRecord>> AlertRepo::claim_due(std::string_view owner_id,
                  "claim_due requires owner_id, now_utc and lease_until_utc", "alert_repo"};
   }
   const std::int64_t bound_limit = static_cast<std::int64_t>(limit == 0 ? 1 : limit);
-  Result<Statement> statement = db_->prepare(
-      std::string("UPDATE alerts SET claimed_by = ?1, claimed_until_utc = ?3, "
-                  "updated_at_utc = ?2 WHERE id IN ("
-                  "SELECT id FROM alerts WHERE status IN ('pending','failed_retryable') "
-                  "AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?2) "
-                  "AND (claimed_until_utc IS NULL OR claimed_until_utc <= ?2) "
-                  "ORDER BY COALESCE(next_attempt_at_utc, '') ASC, id ASC LIMIT ?4) "
-                  "RETURNING ") +
-      kSelectColumns);
+  std::vector<std::string> excluded;
+  for (const std::string& channel_id : excluded_channel_ids) {
+    if (!channel_id.empty() &&
+        std::find(excluded.begin(), excluded.end(), channel_id) == excluded.end()) {
+      excluded.push_back(channel_id);
+    }
+  }
+  std::string sql =
+      "UPDATE alerts SET claimed_by = ?1, claimed_until_utc = ?3, "
+      "updated_at_utc = ?2 WHERE id IN ("
+      "SELECT id FROM alerts WHERE status IN ('pending','failed_retryable') "
+      "AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?2) "
+      "AND (claimed_until_utc IS NULL OR claimed_until_utc <= ?2) ";
+  for (std::size_t i = 0; i < excluded.size(); ++i) {
+    sql += "AND channel_id <> ?" + std::to_string(i + 5U) + " ";
+  }
+  sql += "ORDER BY COALESCE(next_attempt_at_utc, '') ASC, id ASC LIMIT ?4) RETURNING ";
+  sql += kSelectColumns;
+  Result<Statement> statement = db_->prepare(sql);
   if (!statement) {
     return statement.error();
   }
@@ -201,6 +226,9 @@ Result<std::vector<AlertRecord>> AlertRepo::claim_due(std::string_view owner_id,
   stmt.bind(2, now_utc);
   stmt.bind(3, lease_until_utc);
   stmt.bind(4, bound_limit);
+  for (std::size_t i = 0; i < excluded.size(); ++i) {
+    stmt.bind(static_cast<int>(i + 5U), excluded[i]);
+  }
   std::vector<AlertRecord> records;
   for (;;) {
     bool has_row = false;

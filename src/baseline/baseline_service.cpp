@@ -33,9 +33,6 @@ struct LocalClock {
 
 std::optional<LocalClock> local_clock(std::int64_t utc_ms, std::string_view timezone) {
   auto local = core::format_local_ms(utc_ms, timezone);
-  if (!local && timezone != "UTC") {
-    local = core::format_local_ms(utc_ms, "UTC");
-  }
   if (!local) {
     return std::nullopt;
   }
@@ -88,6 +85,7 @@ std::int64_t BaselineService::now_utc_ms() const {
 }
 
 core::Status BaselineService::start() {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
   std::lock_guard<std::mutex> lock(mutex_);
   if (started_) {
     return core::Status::success();
@@ -108,13 +106,16 @@ core::Status BaselineService::start() {
 }
 
 void BaselineService::stop() {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  std::thread joining;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
+    joining = std::move(thread_);
   }
   cv_.notify_all();
-  if (thread_.joinable()) {
-    thread_.join();
+  if (joining.joinable()) {
+    joining.join();
   }
   std::lock_guard<std::mutex> lock(mutex_);
   flush_locked();
@@ -325,6 +326,11 @@ std::vector<rules::BaselineEvaluation> BaselineService::commit_window_locked(
     return evaluations;
   }
   const BaselineCameraConfig* camera = find_camera_locked(observation.camera_id);
+  if (camera == nullptr && !options_.cameras.empty()) {
+    log_warn(options_.logger, "ignoring baseline observation for unknown camera",
+             {{"camera_id", observation.camera_id}});
+    return evaluations;
+  }
   const BaselineConfig config = camera != nullptr ? camera->config : options_.config;
   if (!config.enabled) {
     return evaluations;
@@ -346,11 +352,10 @@ std::vector<rules::BaselineEvaluation> BaselineService::commit_window_locked(
   const std::string timezone = camera != nullptr ? camera->timezone : options_.site_timezone;
   const std::int64_t window_start_ms =
       observation.window_start_utc_ms > 0 ? observation.window_start_utc_ms : now_utc_ms;
-  std::optional<LocalClock> clock = local_clock(window_start_ms, timezone);
+  const std::optional<LocalClock> clock = local_clock(window_start_ms, timezone);
   if (!clock) {
-    clock = local_clock(window_start_ms, "UTC");
-  }
-  if (!clock) {
+    log_warn(options_.logger, "invalid baseline timezone; rejecting observation",
+             {{"camera_id", observation.camera_id}, {"timezone", timezone}});
     return evaluations;
   }
   if (camera != nullptr &&
@@ -449,6 +454,19 @@ std::vector<rules::BaselineEvaluation> BaselineService::commit_window_locked(
   window_row.object_count = observation.object_count;
   window_row.max_dwell = observation.max_dwell_seconds;
   window_row.mean_speed = observation.mean_speed;
+  const std::size_t pending_cap =
+      options_.max_pending_windows > 0 ? options_.max_pending_windows : 1;
+  if (pending_windows_.size() >= pending_cap) {
+    const std::size_t drop =
+        std::max<std::size_t>(1, std::min(pending_windows_.size(), pending_cap / 4 + 1));
+    pending_windows_.erase(pending_windows_.begin(), pending_windows_.begin() + drop);
+    pending_windows_dropped_ += drop;
+    if (pending_windows_dropped_ == drop || pending_windows_dropped_ % 4096 < drop) {
+      log_warn(options_.logger, "baseline pending window buffer full; dropping oldest rows",
+               {{"dropped", drop}, {"cap", pending_cap},
+                {"total_dropped", pending_windows_dropped_}});
+    }
+  }
   pending_windows_.push_back(std::move(window_row));
 
   if (options_.metrics != nullptr) {
@@ -507,7 +525,6 @@ void BaselineService::reconfigure(BaselineConfig config, int retention_days,
 
 BaselineCoverageReport BaselineService::coverage() {
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_locked();
   const std::int64_t now_ms = now_utc_ms();
   BaselineCoverageReport report;
   report.enabled = options_.config.enabled;
@@ -537,6 +554,8 @@ BaselineCoverageReport BaselineService::coverage() {
 
         std::optional<BaselineMetaRow> meta;
         std::vector<BaselineStatsRow> stats;
+        const GroupKey key{camera.camera_id, zone.zone_id, class_name, zone.zone_hash};
+        const auto group_it = groups_.find(key);
         if (repo_) {
           const auto meta_result = repo_->get_meta(camera.camera_id, zone.zone_id, class_name,
                                                    zone.zone_hash);
@@ -548,15 +567,17 @@ BaselineCoverageReport BaselineService::coverage() {
           if (stats_result) {
             stats = stats_result.value();
           }
-        } else {
-          const GroupKey key{camera.camera_id, zone.zone_id, class_name, zone.zone_hash};
-          const auto group_it = groups_.find(key);
-          if (group_it != groups_.end()) {
-            meta = group_it->second.meta;
-            for (const auto& [bucket, row] : group_it->second.buckets) {
-              (void)bucket;
-              stats.push_back(row);
-            }
+        }
+        // Overlay the authoritative in-memory group (which already includes
+        // loaded rows plus unflushed updates) without forcing a synchronous
+        // flush under the service lock.
+        if (group_it != groups_.end()) {
+          meta = group_it->second.meta;
+          stats.clear();
+          stats.reserve(group_it->second.buckets.size());
+          for (const auto& [bucket, row] : group_it->second.buckets) {
+            (void)bucket;
+            stats.push_back(row);
           }
         }
 
@@ -654,6 +675,13 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
     log_warn(options_.logger, "cannot prune baseline windows",
              {{"detail", pruned_windows.error().describe()}});
   }
+  if (dirty_meta_.empty()) {
+    const auto pruned_orphans = repo_->prune_orphan_windows();
+    if (!pruned_orphans) {
+      log_warn(options_.logger, "cannot prune orphan baseline windows",
+               {{"detail", pruned_orphans.error().describe()}});
+    }
+  }
   if (options_.retention_days > 0) {
     const auto stats_cutoff = core::format_utc_ms(
         now_utc_ms - static_cast<std::int64_t>(options_.retention_days) * kDayMs);
@@ -692,7 +720,12 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
   }
 
   const std::optional<LocalClock> local = local_clock(now_utc_ms, options_.site_timezone);
-  if (!local.has_value() || local->hour < 3) {
+  if (!local.has_value()) {
+    log_warn(options_.logger, "invalid baseline site timezone; skipping maintenance",
+             {{"timezone", options_.site_timezone}});
+    return;
+  }
+  if (local->hour < 3) {
     return;  // daily EWMA adaptation runs at/after 03:00 local time
   }
   const std::string today = local->date;
@@ -719,6 +752,9 @@ void BaselineService::run_maintenance_locked(std::int64_t now_utc_ms) {
       continue;
     }
     const BaselineCameraConfig* camera = find_camera_locked(meta.camera_id);
+    if (camera == nullptr && !options_.cameras.empty()) {
+      continue;  // metadata for a camera no longer configured
+    }
     const BaselineConfig config = camera != nullptr ? camera->config : options_.config;
     if (!config.enabled) {
       continue;

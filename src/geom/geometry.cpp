@@ -70,15 +70,13 @@ LineCrossingKind detect_line_crossing(const LineSegment& gate, const Vec2& previ
   const double before = side_of_line(gate, previous);
   const double after = side_of_line(gate, current);
   constexpr double epsilon = 1e-9;
-  if (std::abs(before) <= epsilon) {
-    return LineCrossingKind::none;
-  }
   LineCrossingKind kind = LineCrossingKind::none;
-  if (before > epsilon && after <= epsilon) {
+  if (before > epsilon && after < -epsilon) {
     kind = LineCrossingKind::positive_to_negative;
-  } else if (before < -epsilon && after >= -epsilon) {
+  } else if (before < -epsilon && after > epsilon) {
     kind = LineCrossingKind::negative_to_positive;
   } else {
+    // Points touching or moving along the line are not a crossing.
     return LineCrossingKind::none;
   }
   if (!segments_intersect(gate, LineSegment{previous, current})) {

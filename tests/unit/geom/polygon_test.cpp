@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -93,4 +95,34 @@ TEST(PolygonTest, RasterizeUnionMask) {
   EXPECT_GT(cv::countNonZero(dilated), cv::countNonZero(mask));
 
   EXPECT_EQ(cv::countNonZero(rasterize_union_mask(width, height, {})), 0);
+}
+
+TEST(PolygonTest, RejectsNonFiniteAndClampsExtremeCoordinates) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const Polygon square_poly = square(0.2F, 0.2F, 0.8F, 0.8F);
+  EXPECT_FALSE(point_in_polygon({nan, 0.5F}, square_poly));
+  EXPECT_FALSE(point_in_polygon({0.5F, inf}, square_poly));
+  Polygon bad = square_poly;
+  bad[1].x = nan;
+  EXPECT_FALSE(point_in_polygon({0.5F, 0.5F}, bad));
+  EXPECT_FALSE(point_in_polygon({0.5F, 0.5F}, Polygon{{0.0F, 0.0F}, {nan, 0.0F}, {1.0F, 1.0F}}));
+
+  // Extreme finite coordinates must not overflow casts and should still give
+  // a finite area.
+  const Polygon extreme{{-1e30F, -1e30F}, {1e30F, -1e30F}, {1e30F, 1e30F}, {-1e30F, 1e30F}};
+  EXPECT_TRUE(std::isfinite(polygon_area(extreme)));
+  EXPECT_FALSE(point_in_polygon({0.5F, 0.5F}, extreme) &&
+               !point_in_polygon({0.5F, 0.5F}, unit_square()));
+  EXPECT_TRUE(point_in_polygon({0.5F, 0.5F}, extreme));
+}
+
+TEST(PolygonTest, RasterizeValidatesDimensionsAndSkipsNonFinitePolygons) {
+  EXPECT_TRUE(rasterize_union_mask(0, 10, {}).empty());
+  EXPECT_TRUE(rasterize_union_mask(10, -1, {}).empty());
+  EXPECT_THROW(rasterize_union_mask(100000, 100000, {unit_square()}), std::invalid_argument);
+  EXPECT_THROW(rasterize_union_mask(9000, 9000, {unit_square()}), std::invalid_argument);
+  Polygon bad = square(0.2F, 0.2F, 0.8F, 0.8F);
+  bad[0].x = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_EQ(cv::countNonZero(rasterize_union_mask(50, 50, {bad})), 0);
 }

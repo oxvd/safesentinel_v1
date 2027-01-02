@@ -50,7 +50,8 @@ void validate_options(const TrackerOptions& options) {
     throw std::invalid_argument("Tracker EMA alphas must be in (0, 1]");
   }
   if (options.class_swap_penalty < 0.0F || options.trajectory_points < 1 ||
-      options.class_vote_memory < 1 || options.max_hungarian_size < 1) {
+      options.class_vote_memory < 1 || options.max_hungarian_size < 1 ||
+      options.max_tentative_tracks < 1) {
     throw std::invalid_argument("Tracker sizing options are out of range");
   }
   if (!(options.kalman_q > 0.0F) || !(options.kalman_r > 0.0F)) {
@@ -101,6 +102,7 @@ Tracker::InternalTrack Tracker::make_track(const vision::Detection& detection,
   initial.w = std::max(detection.x2 - detection.x1, kMinBoxSide);
   initial.h = std::max(detection.y2 - detection.y1, kMinBoxSide);
   InternalTrack track(next_id_++, initial, options_.kalman_q, options_.kalman_r);
+  track.matched_this_frame = true;
   track.state = TrackState::tentative;
   track.class_id = detection.class_id;
   track.class_name = detection.class_name;
@@ -116,6 +118,7 @@ Tracker::InternalTrack Tracker::make_track(const vision::Detection& detection,
   const float anchor_x = std::clamp(box.center_x(), 0.0F, 1.0F);
   const float anchor_y = std::clamp(box.y2, 0.0F, 1.0F);
   track.trajectory.push_back(AnchorPoint{anchor_x, anchor_y, now_mono_ms});
+  track.matched_this_frame = true;
   track.stationary_active = true;
   track.stationary_since_mono_ms = now_mono_ms;
   track.stationary_ref_x = anchor_x;
@@ -145,16 +148,32 @@ std::vector<std::pair<std::size_t, std::size_t>> Tracker::associate(
   for (std::size_t j = 0; j < track_count; ++j) {
     track_boxes[j] = box_from_state(tracks_[track_indices[j]].filter.state());
   }
+  const auto ious = [&]() {
+    std::vector<std::vector<float>> values(detection_count,
+                                           std::vector<float>(track_count, 0.0F));
+    for (std::size_t i = 0; i < detection_count; ++i) {
+      for (std::size_t j = 0; j < track_count; ++j) {
+        values[i][j] = box_iou(detection_boxes[i], track_boxes[j]);
+      }
+    }
+    return values;
+  }();
   std::vector<std::vector<double>> weights(detection_count,
-                                           std::vector<double>(track_count, 0.0));
+                                           std::vector<double>(track_count, -1.0));
   for (std::size_t i = 0; i < detection_count; ++i) {
     const int detection_class = detections[detection_indices[i]].class_id;
     for (std::size_t j = 0; j < track_count; ++j) {
-      double weight = static_cast<double>(box_iou(detection_boxes[i], track_boxes[j]));
-      if (detection_class != tracks_[track_indices[j]].class_id) {
-        weight -= static_cast<double>(options_.class_swap_penalty);
+      const float raw_iou = ious[i][j];
+      if (raw_iou < iou_threshold) {
+        continue;
       }
-      weights[i][j] = weight;
+      // The raw IoU gate is evaluated separately; the penalty only breaks
+      // ties/ranks class-swapped pairs and must not raise the effective gate.
+      double rank = static_cast<double>(raw_iou);
+      if (detection_class != tracks_[track_indices[j]].class_id) {
+        rank -= static_cast<double>(options_.class_swap_penalty);
+      }
+      weights[i][j] = std::max(rank, 1e-9);
     }
   }
   if (detection_count <= options_.max_hungarian_size &&
@@ -166,7 +185,7 @@ std::vector<std::pair<std::size_t, std::size_t>> Tracker::associate(
         continue;
       }
       const auto j = static_cast<std::size_t>(column);
-      if (weights[i][j] >= static_cast<double>(iou_threshold)) {
+      if (ious[i][j] >= iou_threshold) {
         matches.emplace_back(detection_indices[i], track_indices[j]);
       }
     }
@@ -181,7 +200,7 @@ std::vector<std::pair<std::size_t, std::size_t>> Tracker::associate(
   std::vector<Candidate> candidates;
   for (std::size_t i = 0; i < detection_count; ++i) {
     for (std::size_t j = 0; j < track_count; ++j) {
-      if (weights[i][j] >= static_cast<double>(iou_threshold)) {
+      if (ious[i][j] >= iou_threshold) {
         candidates.push_back(Candidate{i, j, weights[i][j]});
       }
     }
@@ -211,7 +230,23 @@ void Tracker::apply_detection(InternalTrack& track, const vision::Detection& det
   track.filter.update(cx, cy, width, height);
   ++track.hits;
   track.misses = 0;
+  track.matched_this_frame = true;
   const std::int64_t previous_matched = track.last_matched_mono_ms;
+  const bool recovered_from_lost = track.state == TrackState::lost;
+  if (recovered_from_lost && now_mono_ms > previous_matched) {
+    // Pause dwell/stationary accumulators while the track was unobserved:
+    // shift their start timestamps by the missed gap so recovered tracks do
+    // not accrue false duration during occlusion.
+    const std::int64_t gap = now_mono_ms - previous_matched;
+    if (track.stationary_active) {
+      track.stationary_since_mono_ms += gap;
+    }
+    for (auto& entry : track.zone_dwell) {
+      if (entry.second.inside) {
+        entry.second.entered_mono_ms += gap;
+      }
+    }
+  }
   track.last_matched_mono_ms = now_mono_ms;
 
   const auto confidence_alpha = static_cast<float>(options_.confidence_ema_alpha);
@@ -332,6 +367,23 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
   const std::int64_t max_lost_ms =
       static_cast<std::int64_t>(options_.max_lost_seconds * 1000.0);
   const double confirm_window_ms = options_.confirm_window_seconds * 1000.0;
+  for (InternalTrack& track : tracks_) {
+    track.matched_this_frame = false;
+  }
+  // Drop non-finite/degenerate detections before they can poison the Kalman
+  // state or association math.
+  std::vector<vision::Detection> clean_detections;
+  clean_detections.reserve(detections.size());
+  for (const vision::Detection& detection : detections) {
+    if (!std::isfinite(detection.x1) || !std::isfinite(detection.y1) ||
+        !std::isfinite(detection.x2) || !std::isfinite(detection.y2) ||
+        !std::isfinite(detection.score) || !(detection.x2 > detection.x1) ||
+        !(detection.y2 > detection.y1)) {
+      continue;
+    }
+    clean_detections.push_back(detection);
+  }
+  const std::vector<vision::Detection>& clean = clean_detections;
 
   // 1. Expire tracks that can no longer be confirmed or recovered, then
   //    predict the remaining ones to the current timestamp.
@@ -359,10 +411,10 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
   const std::size_t existing_tracks = tracks_.size();
   std::vector<std::size_t> high_score;
   std::vector<std::size_t> low_score;
-  for (std::size_t i = 0; i < detections.size(); ++i) {
-    if (detections[i].score >= options_.high_score_threshold) {
+  for (std::size_t i = 0; i < clean.size(); ++i) {
+    if (clean[i].score >= options_.high_score_threshold) {
       high_score.push_back(i);
-    } else if (detections[i].score >= options_.low_score_threshold) {
+    } else if (clean[i].score >= options_.low_score_threshold) {
       low_score.push_back(i);
     }
   }
@@ -371,12 +423,12 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
     all_tracks[i] = i;
   }
   std::vector<char> track_matched(existing_tracks, 0);
-  std::vector<char> detection_matched(detections.size(), 0);
+  std::vector<char> detection_matched(clean.size(), 0);
 
   // 3. First association: high-score detections vs all tracks.
   for (const auto& [detection_index, track_index] :
-       associate(high_score, all_tracks, detections, options_.iou_match_threshold)) {
-    apply_detection(tracks_[track_index], detections[detection_index], now_mono_ms);
+       associate(high_score, all_tracks, clean, options_.iou_match_threshold)) {
+    apply_detection(tracks_[track_index], clean[detection_index], now_mono_ms);
     track_matched[track_index] = 1;
     detection_matched[detection_index] = 1;
   }
@@ -396,9 +448,9 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
     }
   }
   for (const auto& [detection_index, track_index] :
-       associate(unmatched_low, unmatched_tracks, detections,
+       associate(unmatched_low, unmatched_tracks, clean,
                  options_.low_iou_match_threshold)) {
-    apply_detection(tracks_[track_index], detections[detection_index], now_mono_ms);
+    apply_detection(tracks_[track_index], clean[detection_index], now_mono_ms);
     track_matched[track_index] = 1;
     detection_matched[detection_index] = 1;
   }
@@ -424,7 +476,7 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
       std::vector<std::vector<double>> weights(
           remaining_high.size(), std::vector<double>(remaining_tracks.size(), -1.0));
       for (std::size_t i = 0; i < remaining_high.size(); ++i) {
-        const vision::Detection& detection = detections[remaining_high[i]];
+        const vision::Detection& detection = clean[remaining_high[i]];
         const float det_cx = (detection.x1 + detection.x2) * 0.5F;
         const float det_cy = (detection.y1 + detection.y2) * 0.5F;
         for (std::size_t j = 0; j < remaining_tracks.size(); ++j) {
@@ -449,19 +501,35 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
         }
         const auto track_index = remaining_tracks[static_cast<std::size_t>(column)];
         const auto detection_index = remaining_high[i];
-        apply_detection(tracks_[track_index], detections[detection_index], now_mono_ms);
+        apply_detection(tracks_[track_index], clean[detection_index], now_mono_ms);
         track_matched[track_index] = 1;
         detection_matched[detection_index] = 1;
       }
     }
   }
 
-  // 5. New tentative tracks from unmatched high-score detections.
+  // 5. New tentative tracks from unmatched high-score detections, bounded by
+  //    max_tentative_tracks under detection noise.
+  const bool new_tracks_are_tentative = options_.min_hits_to_confirm > 1;
+  std::size_t tentative_count = 0;
+  if (new_tracks_are_tentative) {
+    for (const InternalTrack& track : tracks_) {
+      if (track.state == TrackState::tentative) {
+        ++tentative_count;
+      }
+    }
+  }
   for (const std::size_t index : high_score) {
     if (detection_matched[index] != 0) {
       continue;
     }
-    tracks_.push_back(make_track(detections[index], now_mono_ms));
+    if (new_tracks_are_tentative && tentative_count >= options_.max_tentative_tracks) {
+      continue;
+    }
+    tracks_.push_back(make_track(clean[index], now_mono_ms));
+    if (new_tracks_are_tentative) {
+      ++tentative_count;
+    }
   }
 
   // 6. Lifecycle for unmatched existing tracks (new tracks are untouched).
@@ -487,8 +555,13 @@ void Tracker::update(const std::vector<vision::Detection>& detections,
                                }),
                 tracks_.end());
 
-  // 7. Per-frame post-processing: anchors, stationary accumulator, zone dwell.
+  // 7. Per-frame post-processing for tracks observed in this frame only.
+  //    Lost/unmatched tracks must not keep accruing stationary or dwell time
+  //    from predicted boxes while no object is visible.
   for (InternalTrack& track : tracks_) {
+    if (!track.matched_this_frame) {
+      continue;
+    }
     const Box box = box_from_state(track.filter.state());
     const float anchor_x = std::clamp(box.center_x(), 0.0F, 1.0F);
     const float anchor_y = std::clamp(box.y2, 0.0F, 1.0F);
@@ -534,11 +607,13 @@ std::vector<Track> Tracker::tracks() const {
     track.speed_norm = internal.speed_norm;
     track.heading_deg = internal.heading_deg;
     track.acceleration_norm = internal.acceleration_norm;
+    const std::int64_t stationary_reference =
+        internal.matched_this_frame ? last_update_mono_ms_ : internal.last_matched_mono_ms;
     track.stationary_seconds =
         internal.stationary_active
-            ? std::max(0.0,
-                       static_cast<double>(last_update_mono_ms_ - internal.stationary_since_mono_ms) /
-                           1000.0)
+            ? std::max(0.0, static_cast<double>(stationary_reference -
+                                                internal.stationary_since_mono_ms) /
+                                1000.0)
             : 0.0;
     track.trajectory = internal.trajectory;
     track.zone_dwell = internal.zone_dwell;

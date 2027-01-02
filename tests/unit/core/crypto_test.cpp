@@ -72,6 +72,21 @@ TEST(CryptoTest, Sha256KnownVectors) {
   EXPECT_EQ(sha256_hex(binary), sha256_hex("abc"));
 }
 
+TEST(CryptoTest, StreamingSha256MatchesOneShot) {
+  std::string payload;
+  for (int i = 0; i < 100000; ++i) {
+    payload.push_back(static_cast<char>((i * 37) % 251));
+  }
+  sentinel::core::crypto::Sha256Hasher hasher;
+  hasher.update(std::string_view(payload.data(), 17));
+  hasher.update(std::string_view(payload.data() + 17, 4096));
+  hasher.update(std::string_view(payload.data() + 17 + 4096, payload.size() - 17 - 4096));
+  EXPECT_EQ(hasher.final_hex(), sentinel::core::crypto::sha256_hex(payload));
+  // A finalized hasher is reset for reuse.
+  hasher.update("");
+  EXPECT_EQ(hasher.final_hex(), sentinel::core::crypto::sha256_hex(""));
+}
+
 TEST(CryptoTest, HmacSha256Rfc4231Vectors) {
   // RFC 4231 test case 1.
   const std::vector<std::uint8_t> key1(20, 0x0b);

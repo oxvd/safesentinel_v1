@@ -209,6 +209,33 @@ TEST(EventRepoTest, ValidatesInsertsAndSurfacesConstraintErrors) {
   EXPECT_FALSE(missing.value().has_value());
 }
 
+TEST(EventRepoTest, UpdateProgressBindsEmptyStringsAsNullAndListsAreBounded) {
+  TempDbPath db_path("events_null_consistency");
+  Database db = open_migrated(db_path);
+  EventRepo repo(db);
+  ASSERT_TRUE(repo.insert(make_event("evt_nulls", "cam1", "2026-06-20T22:00:00.000Z")).ok());
+  ASSERT_TRUE(
+      repo.update_progress("evt_nulls", "low", std::nullopt, "", "", "", "2026-06-20T22:00:05.000Z")
+          .ok());
+  auto statement = db.prepare(
+      "SELECT reason IS NULL, metrics_json IS NULL, subjects_json IS NULL FROM events "
+      "WHERE id = 'evt_nulls'");
+  ASSERT_TRUE(statement.ok());
+  bool has_row = false;
+  ASSERT_TRUE(statement.value().step(has_row).ok());
+  ASSERT_TRUE(has_row);
+  EXPECT_TRUE(statement.value().column_bool(0));
+  EXPECT_TRUE(statement.value().column_bool(1));
+  EXPECT_TRUE(statement.value().column_bool(2));
+
+  ASSERT_TRUE(repo.insert(make_event("evt_active_a", "cam1", "2026-06-20T22:01:00.000Z")).ok());
+  ASSERT_TRUE(repo.insert(make_event("evt_active_b", "cam1", "2026-06-20T22:02:00.000Z")).ok());
+  const auto bounded = repo.list_active(1);
+  ASSERT_TRUE(bounded.ok());
+  ASSERT_EQ(bounded.value().size(), 1U);
+  EXPECT_EQ(bounded.value()[0].id, "evt_active_b");
+}
+
 TEST(EventRepoTest, ListsByCameraWithLimitAndListsActiveEvents) {
   TempDbPath db_path("events_list");
   Database db = open_migrated(db_path);

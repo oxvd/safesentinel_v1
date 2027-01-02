@@ -91,6 +91,9 @@ class BaselineRepo {
       std::string_view camera_id, std::string_view zone_id, std::string_view class_name,
       std::string_view from_utc_inclusive, std::string_view to_utc_exclusive) const;
   core::Result<int> prune_windows_before(std::string_view utc) const;
+  // Removes raw windows whose (camera, zone, class) no longer has any
+  // baseline_meta row (e.g. after zone removal / reset).
+  core::Result<int> prune_orphan_windows() const;
   core::Result<int> prune_stats_before(std::string_view utc) const;
 
   // Called when a zone/class sees a new zone_hash: drops old-hash stats/meta

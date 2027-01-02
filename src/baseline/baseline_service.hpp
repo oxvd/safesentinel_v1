@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -39,6 +40,8 @@ struct BaselineServiceOptions {
   int flush_interval_ms = 2000;
   int maintenance_interval_ms = 60000;
   int retention_days = 400;
+  // Bound on unflushed raw-window rows retained during persistent DB failures.
+  std::size_t max_pending_windows = 16384;
   std::function<std::int64_t()> now_utc_ms;
 };
 
@@ -148,11 +151,13 @@ class BaselineService {
 
   BaselineServiceOptions options_;
   std::unique_ptr<BaselineRepo> repo_;
+  mutable std::mutex lifecycle_mutex_;
   mutable std::mutex mutex_;
   std::map<GroupKey, GroupState> groups_;
   std::map<GroupKey, std::set<std::pair<int, int>>> dirty_buckets_;
   std::set<GroupKey> dirty_meta_;
   std::vector<BaselineWindowRow> pending_windows_;
+  std::size_t pending_windows_dropped_ = 0;
   std::condition_variable cv_;
   std::thread thread_;
   bool started_ = false;

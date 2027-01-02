@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -90,4 +91,40 @@ TEST(HomographyTest, ProjectAndDistanceHandleInvalidPoints) {
   ASSERT_TRUE(backward.has_value());
   EXPECT_NEAR(*forward, *backward, 1e-9);
   EXPECT_NEAR(*forward, std::hypot(10.0 * 0.5 / 0.6, 5.0 * 0.5 / 0.6), 1e-6);
+}
+
+TEST(HomographyTest, RejectsNonFiniteInputsAndProjections) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(Homography::compute({{nan, 0.2}, {0.8, 0.2}, {0.8, 0.8}, {0.2, 0.8}},
+                                   {{0.0, 0.0}, {10.0, 0.0}, {10.0, 5.0}, {0.0, 5.0}})
+                   .has_value());
+  EXPECT_FALSE(Homography::compute({{0.2, 0.2}, {0.8, 0.2}, {0.8, 0.8}, {0.2, 0.8}},
+                                   {{0.0, 0.0}, {inf, 0.0}, {10.0, 5.0}, {0.0, 5.0}})
+                   .has_value());
+  const auto homography =
+      Homography::compute({{0.2, 0.2}, {0.8, 0.2}, {0.8, 0.8}, {0.2, 0.8}},
+                          {{0.0, 0.0}, {10.0, 0.0}, {10.0, 5.0}, {0.0, 5.0}});
+  ASSERT_TRUE(homography.has_value());
+  EXPECT_FALSE(homography->project({nan, 0.2}).has_value());
+  EXPECT_FALSE(homography->project({0.2, inf}).has_value());
+  EXPECT_FALSE(homography->distance_m({nan, 0.2}, {0.5, 0.5}).has_value());
+}
+
+TEST(HomographyTest, NormalizationHandlesLargeWorldOffsets) {
+  const std::vector<Vec2> image{{0.2, 0.2}, {0.8, 0.2}, {0.8, 0.8}, {0.2, 0.8}};
+  const double offset_x = 500000.0;
+  const double offset_y = 4500000.0;
+  const std::vector<Vec2> world{{offset_x, offset_y},
+                                {offset_x + 10.0, offset_y},
+                                {offset_x + 10.0, offset_y + 5.0},
+                                {offset_x, offset_y + 5.0}};
+  double reprojection = -1.0;
+  const auto homography = Homography::compute(image, world, &reprojection);
+  ASSERT_TRUE(homography.has_value());
+  EXPECT_LT(reprojection, 1e-6);
+  const auto center = homography->project({0.5, 0.5});
+  ASSERT_TRUE(center.has_value());
+  EXPECT_NEAR(center->x, offset_x + 5.0, 1e-4);
+  EXPECT_NEAR(center->y, offset_y + 2.5, 1e-4);
 }

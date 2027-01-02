@@ -136,24 +136,40 @@ core::Result<Schedule> Schedule::compile(ScheduleSpec spec) {
   if (spec.id.empty()) {
     return Error{ErrorCode::invalid_argument, "schedule id must not be empty", "schedule"};
   }
+  if (spec.id == "always") {
+    return Error{ErrorCode::invalid_argument,
+                 "schedule id 'always' is reserved and cannot be compiled", spec.id};
+  }
   if (!core::is_valid_iana_timezone(spec.timezone)) {
     return Error{ErrorCode::invalid_argument,
                  "unknown IANA timezone '" + spec.timezone + "'", spec.id};
   }
-  if (!spec.full_day) {
-    if (spec.windows.empty()) {
-      return Error{ErrorCode::invalid_argument,
-                   "schedule must define windows or set full_day", spec.id};
+  const auto validate_dates = [&spec](const std::set<std::string>& dates) -> bool {
+    for (const std::string& date : dates) {
+      int days = 0;
+      if (!parse_iso_date(date, days)) {
+        return false;
+      }
     }
-    for (const ScheduleWindow& window : spec.windows) {
-      if (window.start_minute < 0 || window.start_minute >= kMinutesPerDay ||
-          window.end_minute < 0 || window.end_minute >= kMinutesPerDay) {
-        return Error{ErrorCode::invalid_argument, "schedule window is out of range", spec.id};
-      }
-      if (window.start_minute == window.end_minute) {
-        return Error{ErrorCode::invalid_argument,
-                     "window start and end must differ unless full_day is set", spec.id};
-      }
+    return true;
+  };
+  if (!validate_dates(spec.include_dates) || !validate_dates(spec.exclude_dates) ||
+      !validate_dates(spec.calendar_dates)) {
+    return Error{ErrorCode::invalid_argument, "schedule contains malformed YYYY-MM-DD date",
+                 spec.id};
+  }
+  if (!spec.full_day && spec.windows.empty()) {
+    return Error{ErrorCode::invalid_argument,
+                 "schedule must define windows or set full_day", spec.id};
+  }
+  for (const ScheduleWindow& window : spec.windows) {
+    if (window.start_minute < 0 || window.start_minute >= kMinutesPerDay ||
+        window.end_minute < 0 || window.end_minute >= kMinutesPerDay) {
+      return Error{ErrorCode::invalid_argument, "schedule window is out of range", spec.id};
+    }
+    if (!spec.full_day && window.start_minute == window.end_minute) {
+      return Error{ErrorCode::invalid_argument,
+                   "window start and end must differ unless full_day is set", spec.id};
     }
   }
   try {

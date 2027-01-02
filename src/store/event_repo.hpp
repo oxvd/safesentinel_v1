@@ -93,13 +93,14 @@ class EventRepo {
   Result<std::optional<EventRecord>> get(std::string_view id) const;
   Result<std::vector<EventRecord>> list_by_camera(std::string_view camera_id,
                                                   std::size_t limit = 100) const;
-  Result<std::vector<EventRecord>> list_active() const;
+  // All bounded list helpers clamp limits to [1, 10000].
+  Result<std::vector<EventRecord>> list_active(std::size_t limit = 1000) const;
   // Events that still hold a clip path, ordered for disk-pressure purge:
   // low severity first, then oldest first.
-  Result<std::vector<EventRecord>> list_events_with_clip() const;
+  Result<std::vector<EventRecord>> list_events_with_clip(std::size_t limit = 1000) const;
   // Events that still hold a snapshot path, ordered for disk-pressure purge:
   // low severity first, then oldest first.
-  Result<std::vector<EventRecord>> list_events_with_snapshot() const;
+  Result<std::vector<EventRecord>> list_events_with_snapshot(std::size_t limit = 1000) const;
   // Retention: deletes closed events whose closed_at_utc (or started_at_utc
   // when missing) is older than cutoff_utc. Active events are never purged;
   // feedback/alerts/snapshot_index rows cascade.

@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -214,7 +215,9 @@ TEST(TrackerTest, StationaryAccumulatorContinuesAcrossIntermittentDetections) {
   EXPECT_EQ(tracks[0].id, 1U);
   EXPECT_EQ(tracks[0].state, TrackState::confirmed);
   EXPECT_GT(tracks[0].stationary_seconds, stationary_before);
-  EXPECT_GE(tracks[0].stationary_seconds, 2.3);
+  // Missed frames pause the accumulator: only observed stationary time counts
+  // (0..1000 ms plus zero additional time over the 333 ms losses).
+  EXPECT_NEAR(tracks[0].stationary_seconds, 1.0, 0.01);
   EXPECT_NEAR(tracks[0].speed_norm, 0.0F, 0.01F);
   EXPECT_EQ(tracks[0].trajectory.back().ts_mono_ms, 2333);
 }
@@ -392,3 +395,89 @@ TEST(TrackerTest, ValidatesOptionsResetsAndStateNames) {
   ASSERT_EQ(tracker.tracks().size(), 1U);
   EXPECT_EQ(tracker.tracks()[0].id, 1U);
 }
+
+TEST(TrackerTest, LostTracksFreezeStationaryAndDwellUntilRecovery) {
+  const std::vector<ZoneDefinition> zones{
+      ZoneDefinition{"bay", Polygon{{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}}}};
+  Tracker tracker(default_options(), zones);
+  const Detection det = make_detection(0, "person", 0.9F, 0.5F, 0.4F);
+  tracker.update({det}, 0);
+  tracker.update({det}, 333);
+  tracker.update({det}, 666);
+  ASSERT_EQ(tracker.tracks().size(), 1U);
+  ASSERT_EQ(tracker.tracks()[0].state, TrackState::confirmed);
+  const double dwell_before = tracker.tracks()[0].zone_dwell.at("bay").dwell_seconds;
+  const double stationary_before = tracker.tracks()[0].stationary_seconds;
+
+  tracker.update({}, 1000);
+  tracker.update({}, 1333);
+  auto lost = tracker.tracks();
+  ASSERT_EQ(lost.size(), 1U);
+  EXPECT_EQ(lost[0].state, TrackState::lost);
+  EXPECT_NEAR(lost[0].stationary_seconds, stationary_before, 1e-6);
+  EXPECT_NEAR(lost[0].zone_dwell.at("bay").dwell_seconds, dwell_before, 1e-6);
+
+  tracker.update({det}, 1666);
+  auto recovered = tracker.tracks();
+  ASSERT_EQ(recovered.size(), 1U);
+  EXPECT_EQ(recovered[0].id, 1U);
+  EXPECT_EQ(recovered[0].state, TrackState::confirmed);
+  EXPECT_NEAR(recovered[0].stationary_seconds, stationary_before, 0.01);
+  EXPECT_NEAR(recovered[0].zone_dwell.at("bay").dwell_seconds, dwell_before, 0.01);
+
+  tracker.update({det}, 1999);
+  EXPECT_GT(tracker.tracks()[0].stationary_seconds, stationary_before);
+  EXPECT_GT(tracker.tracks()[0].zone_dwell.at("bay").dwell_seconds, dwell_before);
+}
+
+TEST(TrackerTest, CapsTentativeTracksUnderNoise) {
+  TrackerOptions options = default_options();
+  options.max_tentative_tracks = 3;
+  Tracker tracker(options, {});
+  std::vector<Detection> noise;
+  for (int i = 0; i < 20; ++i) {
+    const float cx = 0.05F + 0.045F * static_cast<float>(i);
+    noise.push_back(make_detection(0, "person", 0.9F, cx, 0.5F, 0.01F, 0.01F));
+  }
+  tracker.update(noise, 0);
+  ASSERT_EQ(tracker.tracks().size(), 3U);
+  for (const Track& track : tracker.tracks()) {
+    EXPECT_EQ(track.state, TrackState::tentative);
+  }
+  tracker.update(noise, 333);
+  EXPECT_LE(tracker.tracks().size(), 3U);
+
+  TrackerOptions bad = default_options();
+  bad.max_tentative_tracks = 0;
+  EXPECT_THROW(Tracker{bad}, std::invalid_argument);
+}
+
+TEST(TrackerTest, IgnoresNonFiniteDetections) {
+  Tracker tracker(default_options(), {});
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  Detection bad = make_detection(0, "person", 0.9F, 0.5F, 0.4F);
+  bad.x1 = nan;
+  Detection bad_score = make_detection(0, "person", 0.9F, 0.5F, 0.4F);
+  bad_score.score = nan;
+  tracker.update({bad, bad_score}, 0);
+  EXPECT_TRUE(tracker.tracks().empty());
+  const Detection good = make_detection(0, "person", 0.9F, 0.5F, 0.4F);
+  tracker.update({good}, 333);
+  ASSERT_EQ(tracker.tracks().size(), 1U);
+  EXPECT_TRUE(std::isfinite(tracker.tracks()[0].box.x1));
+}
+
+TEST(TrackerTest, ClassSwapPenaltyDoesNotRaiseIoUThreshold) {
+  Tracker tracker(default_options(), {});
+  // IoU between identical 0.2x0.2 boxes shifted 0.1 in x is 1/3 (~0.333),
+  // above the 0.3 gate but below gate + 0.2 penalty.
+  const Detection person = make_detection(0, "person", 0.9F, 0.5F, 0.4F, 0.2F, 0.2F);
+  tracker.update({person}, 0);
+  const Detection car = make_detection(2, "car", 0.9F, 0.6F, 0.4F, 0.2F, 0.2F);
+  tracker.update({car}, 333);
+  const auto tracks = tracker.tracks();
+  ASSERT_EQ(tracks.size(), 1U);
+  EXPECT_EQ(tracks[0].id, 1U);
+  EXPECT_EQ(tracks[0].hits, 2U);
+}
+

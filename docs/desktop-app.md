@@ -110,7 +110,7 @@ the source tree (development builds).
 | Alerts when unfocused | Tray balloon: `Safe Sentinel - <Severity> alert` + `title - camera`; click opens Guard window | Desktop notification (`GNotification`, default action opens Guard window) |
 | Debounce / dedup | 1.5 s debounce, 15 s dedup per `event_id` | Same |
 | Same-origin `window.open` / `target=_blank` | Opens a new app window | Opens a new app window using a related WebKit view |
-| External links (`http`, `https`, `mailto`) | Default system browser / mail client | Default system handler |
+| External links (`http`, `https`, `mailto`) | Default system browser / mail client; allowlisted by shared URL policy | Default system handler; allowlisted by shared URL policy |
 | Downloads | Saved to the user's Downloads folder with sanitized, collision-free names (`name (N).ext`) | Same (`$XDG_DOWNLOAD_DIR` -> `~/Downloads` -> temp dir) |
 | Permissions (camera, mic, geolocation, notifications, ...) | Automatically denied | Automatically denied |
 | Web process / renderer failure | WebView2 process failure: restarts the control (browser process) or reloads the page | `web-process-terminated`: reloads the page |
@@ -157,6 +157,17 @@ window.SafeSentinelDesktop.notifyAlert(alert)
 - The page is served from the local Safe Sentinel HTTP server on loopback
   (embedded mode) or the configured `--attach` origin. No remote content is
   loaded into the app window.
+- Cross-origin navigation is blocked (WebView2 `NavigationStarting` cancel and
+  WebKitGTK `decide-policy`); bridge messages are accepted only when their
+  source URI has the exact configured origin (WebView2 `get_Source()` and
+  WebKitGTK sender view URI check). Origins compare scheme/host/port exactly,
+  rejecting textual-prefix spoofing such as `host.evil.test`.
+- External OS handoffs allow only syntactically valid `http://`, `https://` and
+  `mailto:` URLs; `file:`, `javascript:`, `data:`, credential-bearing URLs,
+  control characters/whitespace and malformed ports are rejected.
+- `desktop.json` and the seeded `sentinel.json` are persisted atomically with
+  owner-only permissions (POSIX 0600; Windows protected owner DACL). Window
+  settings are validated on load (800×600 .. 20000×20000).
 - The web UI keeps its `Content-Security-Policy` (`script-src 'self'`); the
   desktop shell injects no inline scripts. Setup-token autofill is performed by
   the host through script evaluation after navigation completes.

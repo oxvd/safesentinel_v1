@@ -196,7 +196,8 @@ std::optional<double> MetricsRegistry::gauge(std::string_view name,
 std::optional<MetricsRegistry::HistogramSummary> MetricsRegistry::histogram(
     std::string_view name, const MetricLabels& labels) const {
   const std::string key = series_key(name, labels);
-  std::vector<double> samples_copy;
+  thread_local std::vector<double> samples_copy;
+  samples_copy.clear();
   HistogramSummary summary;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -205,7 +206,7 @@ std::optional<MetricsRegistry::HistogramSummary> MetricsRegistry::histogram(
       return std::nullopt;
     }
     const Histogram& histogram = it->second;
-    samples_copy = histogram.samples;
+    samples_copy.assign(histogram.samples.begin(), histogram.samples.end());
     summary.count = histogram.count;
     summary.sum = histogram.sum;
     summary.min = histogram.min;
@@ -225,22 +226,15 @@ nlohmann::ordered_json MetricsRegistry::snapshot_json() const {
 
   std::map<std::string, std::int64_t> counters_copy;
   std::map<std::string, double> gauges_copy;
-  std::map<std::string, std::vector<double>> sample_copies;
-  struct Lifetime {
-    std::uint64_t count = 0;
-    double sum = 0.0;
-    double min = 0.0;
-    double max = 0.0;
-  };
-  std::map<std::string, Lifetime> lifetimes;
-
+  std::vector<std::string> histogram_keys;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     counters_copy = counters_;
     gauges_copy = gauges_;
+    histogram_keys.reserve(histograms_.size());
     for (const auto& [key, histogram] : histograms_) {
-      sample_copies[key] = histogram.samples;
-      lifetimes[key] = Lifetime{histogram.count, histogram.sum, histogram.min, histogram.max};
+      (void)histogram;
+      histogram_keys.push_back(key);
     }
   }
 
@@ -250,8 +244,32 @@ nlohmann::ordered_json MetricsRegistry::snapshot_json() const {
   for (const auto& [key, value] : gauges_copy) {
     gauges_json[key] = value;
   }
-  for (auto& [key, samples] : sample_copies) {
-    const Lifetime& lifetime = lifetimes[key];
+
+  // Copy/percentile one histogram at a time to avoid duplicating every sample
+  // window in memory for large registries. Each histogram is internally
+  // consistent (lifetime stats and sample window copied under the same lock).
+  thread_local std::vector<double> samples;
+  for (const std::string& key : histogram_keys) {
+    samples.clear();
+    struct Lifetime {
+      std::uint64_t count = 0;
+      double sum = 0.0;
+      double min = 0.0;
+      double max = 0.0;
+    } lifetime;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = histograms_.find(key);
+      if (it == histograms_.end()) {
+        continue;
+      }
+      const Histogram& histogram = it->second;
+      samples.assign(histogram.samples.begin(), histogram.samples.end());
+      lifetime.count = histogram.count;
+      lifetime.sum = histogram.sum;
+      lifetime.min = histogram.min;
+      lifetime.max = histogram.max;
+    }
     std::sort(samples.begin(), samples.end());
     nlohmann::ordered_json entry = nlohmann::ordered_json::object();
     entry["count"] = lifetime.count;

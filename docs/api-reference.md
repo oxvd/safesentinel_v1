@@ -97,9 +97,9 @@ unsupported media type, 422 validation error, 429 rate limited, 5xx internal.
 | GET | `/api/system/health` | viewer+ | Component states, process RSS/CPU, DB/log sizes, metrics snapshot |
 | GET | `/api/metrics` | admin | Full metrics registry JSON |
 | GET | `/api/system/events` | admin | Recent `system_events` (`limit`, `level` filters, redacted detail) |
-| GET | `/api/system/logs` | admin | Tail JSON log lines (`limit`, `level`) |
-| GET | `/api/system/diagnostics` | admin | Redacted diagnostics ZIP (no clips/secrets) |
-| POST | `/api/system/backup` | admin CSRF | Online SQLite backup -> store-only ZIP (redacted config; saved under `backup/`) |
+| GET | `/api/system/logs` | admin | Tail JSON log lines (`limit` 1–2000, `level`); reads at most the last 4 MiB and drops any leading partial line |
+| GET | `/api/system/diagnostics` | admin | Redacted diagnostics ZIP (no clips/secrets); bounded inputs: log tail 200 KiB, manifest cap 256 KiB (`manifest_truncated`), events 100, system events 200 |
+| POST | `/api/system/backup` | admin CSRF | Online SQLite backup -> streamed store-only ZIP (redacted config; owner-only atomic save under `backup/`, newest 20 retained; DB streamed from disk, not held in RAM) |
 | POST | `/api/system/restore` | admin CSRF | Raw zip body; `dry_run` default true validates safe entries + SQLite header + config; live restore returns 409 |
 | GET | `/api/system/version` | viewer+ | Version/build/site/model/licenses |
 

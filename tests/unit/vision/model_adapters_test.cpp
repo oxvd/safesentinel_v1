@@ -376,6 +376,33 @@ TEST(YoloV8AdapterTest, DropThresholdSmallBoxesAndUnknownClasses) {
   EXPECT_FLOAT_EQ(detections[0].y2, 0.5F);
 }
 
+TEST(YoloV8AdapterTest, DisambiguatesAnchorsFirstWhenAnchorsNotGreaterThanChannels) {
+  AdapterSettings settings;
+  settings.class_map = {{0, "person"}, {1, "car"}};
+  settings.confidence_default = 0.35F;
+  YoloV8Adapter adapter(settings);
+  const PreprocessMeta meta = identity_meta(100, 100);
+  // 4 anchors, 6 channels (N < C): the legacy shape[1] <= shape[2] heuristic
+  // misreads this anchors-first tensor as channels-first with 0 classes.
+  constexpr int kAnchors = 4;
+  constexpr int kChannels = 6;
+  std::vector<float> data(static_cast<std::size_t>(kAnchors * kChannels), 0.0F);
+  const auto set = [&data](int anchor, int channel, float value) {
+    data[static_cast<std::size_t>(anchor * kChannels + channel)] = value;
+  };
+  set(0, 0, 20); set(0, 1, 20); set(0, 2, 20); set(0, 3, 20); set(0, 4, 0.9F);
+  set(1, 0, 70); set(1, 1, 70); set(1, 2, 20); set(1, 3, 20); set(1, 5, 0.7F);
+  std::vector<Ort::Value> outputs;
+  outputs.push_back(make_f32(data, {1, kAnchors, kChannels}));
+  const std::vector<Detection> detections = adapter.decode(outputs, meta);
+  ASSERT_EQ(detections.size(), 2U);
+  EXPECT_EQ(detections[0].class_name, "person");
+  EXPECT_FLOAT_EQ(detections[0].score, 0.9F);
+  EXPECT_EQ(detections[1].class_name, "car");
+  EXPECT_FLOAT_EQ(detections[1].score, 0.7F);
+  EXPECT_FLOAT_EQ(detections[1].x1, 0.6F);
+}
+
 TEST(GenericNmsAdapterTest, DecodesRowsAndAppliesNms) {
   GenericNmsAdapter adapter(basic_settings(), NmsOptions{0.5F, 10});
   const PreprocessMeta meta = identity_meta(100, 100);

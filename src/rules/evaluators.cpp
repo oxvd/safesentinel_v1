@@ -99,7 +99,9 @@ class ZonePresenceEvaluator final : public RuleEvaluator {
     }
     const RuleDefinition& rule = *context.rule;
     if (rule.params.require_stationary &&
-        !(track.speed_norm <= 0.01F && track.stationary_seconds > 0.0)) {
+        !(static_cast<double>(track.speed_norm) <=
+              static_cast<double>(rule.params.max_speed_norm) + 1e-9 &&
+          track.stationary_seconds > 0.0)) {
       return signal;
     }
     for (const std::string& zone_id : rule.zones) {
@@ -130,7 +132,7 @@ class ZonePresenceEvaluator final : public RuleEvaluator {
 // --- R2 loitering ----------------------------------------------------------
 class LoiteringEvaluator final : public RuleEvaluator {
  public:
-  explicit LoiteringEvaluator(const RuleDefinition&) {}
+  explicit LoiteringEvaluator(const RuleDefinition& rule) : params_(rule.params) {}
 
   std::string_view type() const noexcept override { return "loitering"; }
 
@@ -147,40 +149,71 @@ class LoiteringEvaluator final : public RuleEvaluator {
     }
     const RuleDefinition& rule = *context.rule;
     const RuleParams& params = rule.params;
+    prune_stale(context.now_mono_ms, params);
     if (params.min_speed_norm > 0.0 &&
         static_cast<double>(track.speed_norm) + 1e-9 < params.min_speed_norm) {
       return signal;
     }
     const geom::Vec2 anchor = anchor_of(track);
     for (const std::string& zone_id : rule.zones) {
+      const auto key = std::make_pair(track.id, zone_id);
       const auto dwell_it = track.zone_dwell.find(zone_id);
       if (dwell_it == track.zone_dwell.end() || !dwell_it->second.inside) {
+        anchors_.erase(key);
         continue;
       }
-      const double dwell = dwell_seconds_now(dwell_it->second, context.now_mono_ms);
-      if (dwell + 1e-9 < params.min_dwell_seconds) {
-        continue;
+      const track::ZoneDwell& dwell_state = dwell_it->second;
+      const auto found = anchors_.find(key);
+      if (found == anchors_.end() ||
+          found->second.zone_entered_ms != dwell_state.entered_mono_ms) {
+        anchors_[key] = AnchorState{static_cast<double>(dwell_state.entry_anchor_x),
+                                    static_cast<double>(dwell_state.entry_anchor_y),
+                                    dwell_state.entered_mono_ms, context.now_mono_ms,
+                                    dwell_state.entered_mono_ms};
       }
-      const geom::Vec2 entry{dwell_it->second.entry_anchor_x, dwell_it->second.entry_anchor_y};
-      const double displacement_norm = std::hypot(anchor.x - entry.x, anchor.y - entry.y);
+      AnchorState& state = anchors_.at(key);
+      state.last_seen_ms = context.now_mono_ms;
       const bool use_world = context.homography != nullptr && params.max_radius_world > 0.0;
+      double displacement_norm = 0.0;
       double displacement_m = 0.0;
+      bool outside_radius = false;
       if (use_world) {
-        const auto distance = context.homography->distance_m(entry, anchor);
+        const auto distance = context.homography->distance_m(
+            geom::Vec2{state.anchor_x, state.anchor_y}, anchor);
         if (!distance.has_value()) {
           continue;
         }
         displacement_m = *distance;
-        if (displacement_m >= params.max_radius_world) {
-          continue;
-        }
-      } else if (displacement_norm >= static_cast<double>(params.max_radius_norm)) {
+        displacement_norm =
+            std::hypot(anchor.x - state.anchor_x, anchor.y - state.anchor_y);
+        outside_radius = displacement_m >= params.max_radius_world;
+      } else {
+        displacement_norm =
+            std::hypot(anchor.x - state.anchor_x, anchor.y - state.anchor_y);
+        outside_radius = displacement_norm >= static_cast<double>(params.max_radius_norm);
+      }
+      if (outside_radius) {
+        // Left the loitering radius while still in the zone: start a fresh
+        // stationary anchor/timer at the new position instead of keeping the
+        // original zone-entry anchor forever.
+        state.anchor_x = anchor.x;
+        state.anchor_y = anchor.y;
+        state.since_mono_ms = context.now_mono_ms;
+        state.last_seen_ms = context.now_mono_ms;
+        continue;
+      }
+      const double dwell =
+          std::max(0.0, static_cast<double>(context.now_mono_ms - state.since_mono_ms) / 1000.0);
+      // Never report more continuous dwell than the zone visit itself.
+      const double zone_dwell = dwell_seconds_now(dwell_state, context.now_mono_ms);
+      const double effective_dwell = std::min(dwell, zone_dwell);
+      if (effective_dwell + 1e-9 < params.min_dwell_seconds) {
         continue;
       }
       signal.matched = true;
       signal.zone_id = zone_id;
       signal.metrics = nlohmann::json{
-          {"dwell_seconds", dwell},
+          {"dwell_seconds", effective_dwell},
           {"threshold_dwell_seconds", params.min_dwell_seconds},
           {"displacement_norm", displacement_norm},
           {"mean_speed", static_cast<double>(track.speed_norm)},
@@ -191,11 +224,41 @@ class LoiteringEvaluator final : public RuleEvaluator {
         signal.metrics["displacement_m"] = displacement_m;
       }
       signal.reason = "track " + track.class_name + " loitering in zone '" + zone_id + "' for " +
-                      format_seconds(dwell) + "s";
+                      format_seconds(effective_dwell) + "s";
       return signal;
     }
     return signal;
   }
+
+  void reset_state() override { anchors_.clear(); }
+
+ private:
+  struct AnchorState {
+    double anchor_x = 0.0;
+    double anchor_y = 0.0;
+    std::int64_t since_mono_ms = 0;
+    std::int64_t last_seen_ms = 0;
+    std::int64_t zone_entered_ms = 0;
+  };
+
+  void prune_stale(std::int64_t now_mono_ms, const RuleParams& params) const {
+    if (anchors_.empty()) {
+      return;
+    }
+    const double dwell_based = std::max(0.0, params.min_dwell_seconds) * 2000.0;
+    const std::int64_t stale_ms = std::max<std::int64_t>(
+        60'000, std::min<std::int64_t>(3'600'000, static_cast<std::int64_t>(dwell_based)));
+    for (auto it = anchors_.begin(); it != anchors_.end();) {
+      if (now_mono_ms - it->second.last_seen_ms > stale_ms) {
+        it = anchors_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  RuleParams params_;
+  mutable std::map<std::pair<std::uint64_t, std::string>, AnchorState> anchors_;
 };
 
 // --- R3 stationary ---------------------------------------------------------
@@ -446,25 +509,30 @@ class ProximityEvaluator final : public RuleEvaluator {
     const double relative_speed =
         std::hypot(static_cast<double>(first.velocity_x) - static_cast<double>(second.velocity_x),
                    static_cast<double>(first.velocity_y) - static_cast<double>(second.velocity_y));
-    bool moving_ok = vehicle_speed + 1e-9 >= params.vehicle_min_speed_norm ||
-                     (params.rel_speed_min > 0.0 &&
-                      relative_speed + 1e-9 >= params.rel_speed_min);
-    if (params.require_vehicle_moving &&
-        vehicle_speed + 1e-9 < params.vehicle_min_speed_norm) {
-      moving_ok = false;
+    // `require_vehicle_moving=false` must allow stationary vehicles; only gate
+    // on relative speed when explicitly configured, and gate on absolute
+    // vehicle speed only when the rule requires the vehicle to be moving.
+    bool moving_ok = true;
+    if (params.rel_speed_min > 0.0) {
+      moving_ok = relative_speed + 1e-9 >= params.rel_speed_min;
+    }
+    if (params.require_vehicle_moving) {
+      moving_ok = moving_ok && vehicle_speed + 1e-9 >= params.vehicle_min_speed_norm;
     }
     if (!moving_ok) {
       pair_since_.erase({low_id, high_id});
       return signal;
     }
 
+    prune_stale(context.now_mono_ms, params.ignore_lost_ms);
     const auto key = std::make_pair(low_id, high_id);
     auto it = pair_since_.find(key);
     if (it == pair_since_.end()) {
-      it = pair_since_.emplace(key, context.now_mono_ms).first;
+      it = pair_since_.emplace(key, PairState{context.now_mono_ms, context.now_mono_ms}).first;
     }
-    const double dwell =
-        std::max(0.0, static_cast<double>(context.now_mono_ms - it->second) / 1000.0);
+    it->second.last_seen_ms = context.now_mono_ms;
+    const double dwell = std::max(
+        0.0, static_cast<double>(context.now_mono_ms - it->second.since_mono_ms) / 1000.0);
     if (dwell + 1e-9 < params.proximity_min_dwell_seconds) {
       return signal;
     }
@@ -487,9 +555,28 @@ class ProximityEvaluator final : public RuleEvaluator {
   void reset_state() override { pair_since_.clear(); }
 
  private:
+  struct PairState {
+    std::int64_t since_mono_ms = 0;
+    std::int64_t last_seen_ms = 0;
+  };
+
+  void prune_stale(std::int64_t now_mono_ms, int ignore_lost_ms) const {
+    if (pair_since_.empty()) {
+      return;
+    }
+    const std::int64_t stale_ms = std::max<std::int64_t>(1, ignore_lost_ms);
+    for (auto it = pair_since_.begin(); it != pair_since_.end();) {
+      if (now_mono_ms - it->second.last_seen_ms > stale_ms) {
+        it = pair_since_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   RuleParams params_;
   std::vector<std::string> target_classes_;
-  mutable std::map<std::pair<std::uint64_t, std::uint64_t>, std::int64_t> pair_since_;
+  mutable std::map<std::pair<std::uint64_t, std::uint64_t>, PairState> pair_since_;
 };
 
 // --- R6 crowding -----------------------------------------------------------
@@ -597,8 +684,27 @@ class LineCrossingEvaluator final : public RuleEvaluator {
         static_cast<double>(track.speed_norm) + 1e-9 < params_.min_speed_norm) {
       return signal;
     }
-    const geom::Vec2 previous_anchor{previous.x, previous.y};
     const geom::Vec2 current_anchor{current.x, current.y};
+    // Strict crossing requires opposite sides; when the previous point lies
+    // exactly on the line, look back to the last off-line anchor so a track
+    // that steps onto the line and then crosses still fires exactly once.
+    std::size_t previous_index = track.trajectory.size() - 2;
+    double previous_side =
+        geom::side_of_line(params_.line, geom::Vec2{previous.x, previous.y});
+    constexpr double kOnLineEpsilon = 1e-9;
+    if (std::abs(previous_side) <= kOnLineEpsilon) {
+      while (previous_index > 0) {
+        --previous_index;
+        const track::AnchorPoint& candidate = track.trajectory[previous_index];
+        previous_side =
+            geom::side_of_line(params_.line, geom::Vec2{candidate.x, candidate.y});
+        if (std::abs(previous_side) > kOnLineEpsilon) {
+          break;
+        }
+      }
+    }
+    const geom::Vec2 previous_anchor{track.trajectory[previous_index].x,
+                                     track.trajectory[previous_index].y};
     const geom::LineCrossingKind kind =
         geom::detect_line_crossing(params_.line, previous_anchor, current_anchor);
     if (kind == geom::LineCrossingKind::none) {

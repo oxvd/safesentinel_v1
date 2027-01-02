@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -692,3 +693,47 @@ TEST_F(ApiMediaSystemTest, LiveOverviewAndNotificationsForViewers) {
 }
 
 }  // namespace
+
+TEST_F(ApiMediaSystemTest, LogTailScanAndDiagnosticsInputsAreBounded) {
+  HttpSession admin = create_session();
+  const std::filesystem::path log_path = data_dir_ / "logs" / "sentinel.log";
+  {
+    std::ofstream out(log_path, std::ios::binary | std::ios::app);
+    ASSERT_TRUE(out.good());
+    const std::string filler =
+        "{\"ts\":\"2026-01-01T00:00:00.000Z\",\"level\":\"info\","
+        "\"component\":\"test\",\"message\":\"filler-line\"}\n";
+    const std::size_t target = 5U * 1024U * 1024U;
+    std::string block;
+    block.reserve(target + filler.size());
+    while (block.size() < target) {
+      block += filler;
+    }
+    out.write(block.data(), static_cast<std::streamsize>(block.size()));
+    out << "{\"ts\":\"2026-01-01T00:00:00.000Z\",\"level\":\"error\","
+           "\"component\":\"test\",\"message\":\"tail-marker\"}\n";
+    out.close();
+  }
+  const Reply logs = admin.get("/api/system/logs?limit=1&level=error");
+  ASSERT_EQ(logs.status, 200) << logs.body;
+  ASSERT_EQ(logs.json_body().at("lines").size(), 1U);
+  EXPECT_EQ(logs.json_body().at("lines")[0].at("message"), "tail-marker");
+
+  // A huge model manifest is capped in the diagnostics bundle.
+  std::filesystem::create_directories(data_dir_ / "models");
+  api_test::write_file(data_dir_ / "models" / "manifest.json", std::string(300U * 1024U, 'x'));
+  const Reply diagnostics = admin.get("/api/system/diagnostics");
+  ASSERT_EQ(diagnostics.status, 200);
+  const auto entries = sentinel::api::read_zip(diagnostics.body);
+  ASSERT_TRUE(entries.ok()) << entries.error().describe();
+  std::map<std::string, std::string> by_name;
+  for (const auto& entry : entries.value()) {
+    by_name[entry.name] = entry.data;
+  }
+  const json models = json::parse(by_name.at("models.json"));
+  EXPECT_TRUE(models.at("manifest_truncated").get<bool>());
+  EXPECT_LE(models.at("manifest").get<std::string>().size(), 256U * 1024U);
+  const std::string& log_tail = by_name.at("logs/sentinel.log");
+  EXPECT_LE(log_tail.size(), 200U * 1024U);
+  EXPECT_NE(log_tail.find("tail-marker"), std::string::npos);
+}

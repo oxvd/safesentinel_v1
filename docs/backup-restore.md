@@ -24,7 +24,11 @@
   runs), the redacted effective config, model manifest, and backup metadata
   (`version`, `schema_version`, `config_version`, timestamp). Secret values are
   never written into the archive; restore the environment/secret store
-  separately.
+  separately. The archive is built by a streaming file-backed ZIP writer
+  (64 KiB buffers, two-pass CRC/size for the DB file) into a private
+  owner-only temporary file and then atomically replaced into `backup/`; the
+  database is never loaded into memory as one contiguous buffer. The HTTP
+  download streams the saved archive via the server's file content provider.
 - Back up `secrets.key`/`secrets.enc` and `models/dfine_nano.onnx` out-of-band
   to a secure location if you need a complete disaster-recovery set.
 

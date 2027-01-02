@@ -3,12 +3,15 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "core/crypto.hpp"
 #include "core/result.hpp"
 #include "vision/detection.hpp"
 #include "vision/detector_model.hpp"
@@ -211,4 +214,40 @@ TEST(DetectorModelTest, LoadsRealDfineModelWhenPresent) {
     EXPECT_NEAR(detection.anchor_x, (detection.x1 + detection.x2) * 0.5F, 1e-5F);
     EXPECT_NEAR(detection.anchor_y, detection.y2, 1e-6F);
   }
+}
+
+TEST(DetectorModelTest, BackendGuardsNullModelAndInvalidFrames) {
+  EXPECT_THROW(OnnxRuntimeBackend{nullptr}, std::invalid_argument);
+  auto loaded = DetectorModel::load(tiny_spec());
+  ASSERT_TRUE(loaded.ok()) << loaded.error().describe();
+  OnnxRuntimeBackend backend(loaded.value());
+  cv::Mat gray(32, 32, CV_8UC1);
+  EXPECT_TRUE(backend.detect(gray).empty());
+  EXPECT_EQ(backend.decode_errors(), 1U);
+  EXPECT_EQ(backend.inference_count(), 0U);
+  EXPECT_TRUE(backend.detect(cv::Mat{}).empty());
+  EXPECT_EQ(backend.decode_errors(), 2U);
+}
+
+TEST(DetectorModelTest, Sha256FileStreamsLargeFilesAndReportsErrors) {
+  const auto path = std::filesystem::temp_directory_path() / "sentinel_hash_stream_test.bin";
+  std::string content;
+  for (int i = 0; i < 200000; ++i) {
+    content.push_back(static_cast<char>((i * 53) % 251));
+  }
+  {
+    std::ofstream out(path, std::ios::binary);
+    ASSERT_TRUE(out.good());
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  }
+  std::string error;
+  const std::string file_hash = DetectorModel::sha256_file_hex(path, error);
+  EXPECT_TRUE(error.empty()) << error;
+  EXPECT_EQ(file_hash, sentinel::core::crypto::sha256_hex(content));
+  std::filesystem::remove(path);
+
+  const std::string missing_hash = DetectorModel::sha256_file_hex(
+      std::filesystem::temp_directory_path() / "sentinel_missing_hash_file.bin", error);
+  EXPECT_TRUE(missing_hash.empty());
+  EXPECT_FALSE(error.empty());
 }

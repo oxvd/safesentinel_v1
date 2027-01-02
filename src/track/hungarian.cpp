@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace sentinel::track {
@@ -13,6 +14,11 @@ std::vector<int> maximize_assignment(const std::vector<std::vector<double>>& wei
     return {};
   }
   const std::size_t cols = weights.front().size();
+  for (const auto& row : weights) {
+    if (row.size() != cols) {
+      throw std::invalid_argument("maximize_assignment requires rectangular weights");
+    }
+  }
   std::vector<int> result(rows, -1);
   if (cols == 0) {
     return result;

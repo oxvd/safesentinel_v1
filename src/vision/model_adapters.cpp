@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace sentinel::vision {
@@ -48,6 +49,65 @@ bool map_model_box(const PreprocessMeta& meta, float px1, float py1, float px2, 
   out.x2 = x2;
   out.y2 = y2;
   return true;
+}
+
+struct YoloLayout {
+  bool channels_first = true;
+  std::int64_t channels = 0;
+  std::int64_t anchors = 0;
+};
+
+std::optional<YoloLayout> resolve_yolo_layout(const std::vector<std::int64_t>& shape,
+                                              const AdapterSettings& settings) {
+  if (shape.size() != 3 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0) {
+    return std::nullopt;
+  }
+  int max_class_id = -1;
+  for (const auto& [class_id, class_name] : settings.class_map) {
+    (void)class_name;
+    max_class_id = std::max(max_class_id, class_id);
+  }
+  const auto plausible = [](std::int64_t channels, std::int64_t anchors) {
+    return channels > 4 && anchors > 0;
+  };
+  const std::int64_t dim_a = shape[1];
+  const std::int64_t dim_b = shape[2];
+  const bool cf_ok = plausible(dim_a, dim_b);
+  const bool af_ok = plausible(dim_b, dim_a);
+  if (cf_ok && !af_ok) {
+    return YoloLayout{true, dim_a, dim_b};
+  }
+  if (af_ok && !cf_ok) {
+    return YoloLayout{false, dim_b, dim_a};
+  }
+  if (!cf_ok && !af_ok) {
+    return std::nullopt;
+  }
+  // Both orientations are structurally possible. The dense class-map channel
+  // count (4 + highest class id + 1) is the strongest signal and disambiguates
+  // anchors-first tensors even when N <= C.
+  if (max_class_id >= 0) {
+    const std::int64_t expected_channels = 4 + static_cast<std::int64_t>(max_class_id) + 1;
+    if (dim_a == expected_channels && dim_b != expected_channels) {
+      return YoloLayout{true, dim_a, dim_b};
+    }
+    if (dim_b == expected_channels && dim_a != expected_channels) {
+      return YoloLayout{false, dim_b, dim_a};
+    }
+  }
+  constexpr std::int64_t kMaxChannelSized = 1024;
+  if (dim_a <= kMaxChannelSized && dim_b > kMaxChannelSized) {
+    return YoloLayout{true, dim_a, dim_b};
+  }
+  if (dim_b <= kMaxChannelSized && dim_a > kMaxChannelSized) {
+    return YoloLayout{false, dim_b, dim_a};
+  }
+  if (dim_a != dim_b) {
+    const bool channels_first = dim_a < dim_b;
+    return YoloLayout{channels_first, channels_first ? dim_a : dim_b,
+                      channels_first ? dim_b : dim_a};
+  }
+  return YoloLayout{true, dim_a, dim_b};
 }
 
 float intersection_over_union(const Detection& a, const Detection& b) {
@@ -189,13 +249,13 @@ std::vector<Detection> YoloV8Adapter::decode(const std::vector<Ort::Value>& outp
   if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
     return candidates;
   }
-  const auto shape = info.GetShape();
-  if (shape.size() != 3 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0) {
+  const auto layout = resolve_yolo_layout(info.GetShape(), settings_);
+  if (!layout.has_value()) {
     return candidates;
   }
-  const bool channels_first = shape[1] <= shape[2];
-  const std::int64_t channels = channels_first ? shape[1] : shape[2];
-  const std::int64_t anchors = channels_first ? shape[2] : shape[1];
+  const bool channels_first = layout->channels_first;
+  const std::int64_t channels = layout->channels;
+  const std::int64_t anchors = layout->anchors;
   const std::int64_t class_count = channels - 4;
   if (class_count <= 0) {
     return candidates;

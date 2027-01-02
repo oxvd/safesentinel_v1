@@ -37,6 +37,8 @@ struct TrackerOptions {
   // Optional final association stage by normalized box-center distance; 0
   // disables it. Useful at low analysis FPS when IoU drops between frames.
   float center_distance_gate = 0.0F;
+  // Hard cap on simultaneously tentative tracks to bound noise growth.
+  std::size_t max_tentative_tracks = 64;
 };
 
 struct ZoneDefinition {
@@ -133,6 +135,7 @@ class Tracker {
     std::map<std::string, ZoneDwell> zone_dwell;
     std::deque<int> class_history;
     std::map<int, std::string> class_names;
+    bool matched_this_frame = false;
     bool stationary_active = false;
     std::int64_t stationary_since_mono_ms = 0;
     float stationary_ref_x = 0.0F;

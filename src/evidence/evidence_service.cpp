@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -281,6 +282,20 @@ struct EvidenceService::Impl {
     bool closed = false;
   };
 
+  struct ReservationGuard {
+    Impl* impl = nullptr;
+    std::string id;
+    ReservationGuard() = default;
+    ~ReservationGuard() {
+      if (impl != nullptr && !id.empty()) {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        impl->in_progress_events.erase(id);
+      }
+    }
+    ReservationGuard(const ReservationGuard&) = delete;
+    ReservationGuard& operator=(const ReservationGuard&) = delete;
+  };
+
   struct ClipJob {
     std::string event_id;
     std::string camera_id;
@@ -327,6 +342,11 @@ struct EvidenceService::Impl {
   std::int64_t last_maintenance_ms = 0;
   std::atomic<bool> disk_warning_active{false};
   std::atomic<bool> disk_unrecovered_active{false};
+  std::set<std::string> in_progress_events;
+
+  std::int64_t now_utc_ms() const {
+    return options.now_utc_ms ? options.now_utc_ms() : core::utc_now_ms();
+  }
 
   // --- Small helpers -------------------------------------------------------
 
@@ -352,7 +372,7 @@ struct EvidenceService::Impl {
       return;
     }
     store::SystemEventRecord record;
-    record.ts_utc = core::format_utc_ms(core::utc_now_ms());
+    record.ts_utc = core::format_utc_ms(now_utc_ms());
     record.level = std::string(level);
     record.component = "evidence";
     record.code = std::string(code);
@@ -396,7 +416,7 @@ struct EvidenceService::Impl {
       return;
     }
     const Status updated = options.event_repo->set_clip_result(
-        event_id, status, relative_path, core::format_utc_ms(core::utc_now_ms()));
+        event_id, status, relative_path, core::format_utc_ms(now_utc_ms()));
     if (!updated) {
       log_warn("cannot update clip status",
                {{"event_id", std::string(event_id)},
@@ -759,7 +779,7 @@ struct EvidenceService::Impl {
         // Maintenance is time-driven, independent of clip load: a sustained
         // event stream must never starve retention or disk-pressure recovery.
         if (!done && !stopping && options.background_maintenance) {
-          const std::int64_t now = core::utc_now_ms();
+          const std::int64_t now = now_utc_ms();
           if (now - last_maintenance_ms >= options.maintenance_interval_ms) {
             last_maintenance_ms = now;
             run_maintenance_now = true;
@@ -778,7 +798,7 @@ struct EvidenceService::Impl {
       }
       if (run_maintenance_now) {
         try {
-          run_maintenance(core::utc_now_ms());
+          run_maintenance(now_utc_ms());
         } catch (const std::exception& error) {
           log_warn("evidence maintenance error", {{"detail", error.what()}});
         } catch (...) {
@@ -869,7 +889,7 @@ struct EvidenceService::Impl {
 
     // Crash recovery through the event store (Section 10.3).
     if (options.event_repo != nullptr) {
-      const std::string now_utc = core::format_utc_ms(core::utc_now_ms());
+      const std::string now_utc = core::format_utc_ms(now_utc_ms());
       const auto closed = options.event_repo->close_active_events(now_utc);
       if (!closed) {
         log_warn("startup recovery: cannot close active events",
@@ -989,11 +1009,12 @@ struct EvidenceService::Impl {
                            "evidence");
     }
     if (event.confirmed_wall_ms <= 0) {
-      event.confirmed_wall_ms = core::utc_now_ms();
+      event.confirmed_wall_ms = now_utc_ms();
     }
 
     CameraEvidenceContext context;
     std::vector<BufferedFrame> pre_roll;
+    ReservationGuard reservation;
     {
       std::lock_guard<std::mutex> lock(mutex);
       const auto it = cameras.find(event.camera_id);
@@ -1002,17 +1023,23 @@ struct EvidenceService::Impl {
                              "camera '" + event.camera_id + "' is not configured for evidence",
                              "evidence");
       }
-      if (sessions.find(event.event_id) != sessions.end()) {
+      if (in_progress_events.find(event.event_id) != in_progress_events.end() ||
+          sessions.find(event.event_id) != sessions.end()) {
         return Status::error(ErrorCode::invalid_argument,
                              "duplicate evidence session for event '" + event.event_id + "'",
                              "evidence");
       }
+      // Reserve the event id atomically before any snapshot/spool writes so
+      // concurrent duplicate confirmations cannot race or clobber each other.
+      in_progress_events.insert(event.event_id);
+      reservation.impl = this;
+      reservation.id = event.event_id;
       context = it->second.context;
       pre_roll = it->second.ring->snapshot();
     }
 
     const EvidenceSettings& settings = context.settings;
-    const std::string now_utc = core::format_utc_ms(core::utc_now_ms());
+    const std::string now_utc = core::format_utc_ms(now_utc_ms());
     const auto date_result = core::local_date_path(event.confirmed_wall_ms, options.site_timezone);
     const std::string date_path = date_result ? date_result.value() : "1970/01/01";
 
@@ -1145,6 +1172,8 @@ struct EvidenceService::Impl {
         sessions.emplace(event.event_id, std::move(session));
       }
     }
+    // The reservation guard releases the in-progress marker on scope exit,
+    // after the session/clip job has been committed.
     return Status::success();
   }
 
@@ -1429,7 +1458,7 @@ void EvidenceService::stop() { impl_->stop(); }
 void EvidenceService::offer_frame(std::string_view camera_id, cv::Mat bgr,
                                   EvidenceFrameInput input) {
   if (input.capture_wall_ms <= 0) {
-    input.capture_wall_ms = core::utc_now_ms();
+    input.capture_wall_ms = impl_->now_utc_ms();
   }
   Impl::FrameJob job;
   job.camera_id = std::string(camera_id);

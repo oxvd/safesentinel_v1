@@ -470,3 +470,33 @@ TEST(RuleConfigTest, RejectsInvalidPolygonsUnknownZonesAndMalformedStructures) {
     EXPECT_NE(parsed.error().message.find("params"), std::string::npos);
   }
 }
+
+TEST(RuleConfigTest, RejectsMalformedSchedulePieces) {
+  {
+    json document = minimal_document();
+    document["schedules"][0]["windows"][0]["start"] = "25:00";
+    const auto parsed = parse_camera_rules(document, "yard_cam_04");
+    ASSERT_FALSE(parsed.ok());
+    EXPECT_EQ(parsed.error().code, ErrorCode::invalid_argument);
+  }
+  {
+    json document = minimal_document();
+    document["schedules"][0]["days"].push_back("funday");
+    ASSERT_FALSE(parse_camera_rules(document, "yard_cam_04").ok());
+  }
+  {
+    json document = minimal_document();
+    document["schedules"][0]["calendar_mode"] = "sometimes";
+    ASSERT_FALSE(parse_camera_rules(document, "yard_cam_04").ok());
+  }
+  {
+    json document = minimal_document();
+    document["schedules"][0]["include_dates"] = "2026-01-01";
+    ASSERT_FALSE(parse_camera_rules(document, "yard_cam_04").ok());
+  }
+  {
+    json document = minimal_document();
+    document["schedules"][0]["exclude_dates"].push_back("2026-13-01");
+    ASSERT_FALSE(parse_camera_rules(document, "yard_cam_04").ok());
+  }
+}

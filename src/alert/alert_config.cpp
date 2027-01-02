@@ -112,54 +112,107 @@ core::Result<AlertRuntimeConfig> parse_alert_runtime_config(
   }
 
   // Quiet-hours schedules (same compilation rules as rule schedules).
-  if (const auto schedules_it = document.find("schedules");
-      schedules_it != document.end() && schedules_it->is_array()) {
+  // Malformed pieces are rejected rather than silently skipped.
+  if (const auto schedules_it = document.find("schedules"); schedules_it != document.end()) {
+    if (!schedules_it->is_array()) {
+      return Error{ErrorCode::invalid_argument, "schedules must be an array", "alert_config"};
+    }
     for (const auto& entry : *schedules_it) {
       if (!entry.is_object()) {
-        continue;
+        return Error{ErrorCode::invalid_argument, "schedule entry must be an object",
+                     "alert_config"};
+      }
+      const auto schedule_error = [](std::string message) {
+        return Error{ErrorCode::invalid_argument, std::move(message), "alert_config"};
+      };
+      if (entry.contains("id") && !entry.at("id").is_string()) {
+        return schedule_error("schedule id must be a string");
+      }
+      if (entry.contains("timezone") && !entry.at("timezone").is_string()) {
+        return schedule_error("schedule timezone must be a string");
       }
       geom::ScheduleSpec spec;
       spec.id = string_or(entry, "id", {});
       spec.timezone = string_or(entry, "timezone", "UTC");
-      if (entry.contains("days") && entry.at("days").is_array()) {
+      if (entry.contains("days")) {
+        const auto& days = entry.at("days");
+        if (!days.is_array()) {
+          return schedule_error("schedule days must be an array");
+        }
         spec.days.fill(false);
-        for (const auto& day : entry.at("days")) {
-          if (day.is_string()) {
-            const int index = day_index(day.get<std::string>());
-            if (index >= 0) {
-              spec.days[static_cast<std::size_t>(index)] = true;
-            }
+        for (const auto& day : days) {
+          if (!day.is_string()) {
+            return schedule_error("schedule day entry must be a string");
           }
+          const int index = day_index(day.get<std::string>());
+          if (index < 0) {
+            return schedule_error("schedule contains an unknown weekday name");
+          }
+          spec.days[static_cast<std::size_t>(index)] = true;
         }
       }
+      if (entry.contains("full_day") && !entry.at("full_day").is_boolean()) {
+        return schedule_error("schedule full_day must be a boolean");
+      }
       spec.full_day = bool_or(entry, "full_day", false);
-      if (entry.contains("windows") && entry.at("windows").is_array()) {
-        for (const auto& window : entry.at("windows")) {
+      if (entry.contains("windows")) {
+        const auto& windows = entry.at("windows");
+        if (!windows.is_array()) {
+          return schedule_error("schedule windows must be an array");
+        }
+        for (const auto& window : windows) {
           if (!window.is_object()) {
-            continue;
+            return schedule_error("schedule window entry must be an object");
           }
           const auto start = geom::parse_time_of_day(string_or(window, "start", {}));
           const auto end = geom::parse_time_of_day(string_or(window, "end", {}));
-          if (start.has_value() && end.has_value()) {
-            spec.windows.push_back(geom::ScheduleWindow{*start, *end});
+          if (!start.has_value() || !end.has_value()) {
+            return schedule_error("schedule window start/end must be valid HH:MM times");
           }
+          spec.windows.push_back(geom::ScheduleWindow{*start, *end});
         }
       }
-      if (entry.contains("include_dates") && entry.at("include_dates").is_array()) {
-        for (const auto& date : entry.at("include_dates")) {
-          if (date.is_string()) {
-            spec.include_dates.insert(date.get<std::string>());
+      const auto parse_date_list = [&entry, &schedule_error](
+                                       const char* field, std::set<std::string>& out)
+          -> std::optional<Error> {
+        if (!entry.contains(field)) {
+          return std::nullopt;
+        }
+        const auto& dates = entry.at(field);
+        if (!dates.is_array()) {
+          return schedule_error(std::string("schedule ") + field + " must be an array");
+        }
+        for (const auto& date : dates) {
+          if (!date.is_string()) {
+            return schedule_error(std::string("schedule ") + field +
+                                  " entries must be strings");
           }
+          out.insert(date.get<std::string>());
+        }
+        return std::nullopt;
+      };
+      if (const auto error = parse_date_list("include_dates", spec.include_dates)) {
+        return *error;
+      }
+      if (const auto error = parse_date_list("exclude_dates", spec.exclude_dates)) {
+        return *error;
+      }
+      if (entry.contains("calendar_mode")) {
+        if (!entry.at("calendar_mode").is_string()) {
+          return schedule_error("schedule calendar_mode must be a string");
+        }
+        const std::string mode = entry.at("calendar_mode").get<std::string>();
+        if (mode != "exclude" && mode != "include_only") {
+          return schedule_error("schedule calendar_mode must be 'exclude' or 'include_only'");
         }
       }
-      if (entry.contains("exclude_dates") && entry.at("exclude_dates").is_array()) {
-        for (const auto& date : entry.at("exclude_dates")) {
-          if (date.is_string()) {
-            spec.exclude_dates.insert(date.get<std::string>());
-          }
+      if (entry.contains("calendar")) {
+        if (!entry.at("calendar").is_string()) {
+          return schedule_error("schedule calendar must be a string");
         }
-      }
-      if (entry.contains("calendar") && entry.at("calendar").is_string()) {
+        if (entry.at("calendar").get<std::string>() != "site_holidays") {
+          return schedule_error("schedule calendar must be 'site_holidays'");
+        }
         spec.uses_calendar = true;
         spec.calendar_dates = holidays;
         spec.calendar_mode = string_or(entry, "calendar_mode", "exclude") == "include_only"

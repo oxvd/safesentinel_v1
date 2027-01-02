@@ -220,6 +220,30 @@ ALTER TABLE alerts ADD COLUMN claimed_until_utc TEXT;
 CREATE INDEX idx_alerts_claim ON alerts(status, claimed_until_utc, next_attempt_at_utc);
 )SQL";
 
+// Sessions user FK/cascade + query indexes for retention and event lists.
+// Orphan sessions (from older builds without a FK) are removed before rebuild.
+constexpr std::string_view kSessionFkAndIndexesV4Sql = R"SQL(
+DELETE FROM sessions WHERE user_id NOT IN (SELECT id FROM users);
+CREATE TABLE sessions_v4 (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at_utc TEXT NOT NULL,
+  expires_at_utc TEXT NOT NULL,
+  last_seen_at_utc TEXT NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO sessions_v4(token_hash, user_id, created_at_utc, expires_at_utc, last_seen_at_utc, revoked)
+SELECT token_hash, user_id, created_at_utc, expires_at_utc, last_seen_at_utc, revoked FROM sessions;
+DROP TABLE sessions;
+ALTER TABLE sessions_v4 RENAME TO sessions;
+CREATE INDEX idx_sessions_user ON sessions(user_id);
+CREATE INDEX idx_sessions_expiry ON sessions(expires_at_utc);
+CREATE INDEX idx_events_started ON events(started_at_utc DESC);
+CREATE INDEX idx_event_feedback_event ON event_feedback(event_id);
+CREATE INDEX idx_events_closed ON events(event_state, closed_at_utc);
+CREATE INDEX idx_alerts_created ON alerts(created_at_utc);
+)SQL";
+
 Status validate_migrations(const std::vector<Migration>& migrations) {
   for (std::size_t i = 0; i < migrations.size(); ++i) {
     const Migration& migration = migrations[i];
@@ -273,6 +297,7 @@ const std::vector<Migration>& schema_migrations() {
       Migration{1, "initial_schema_v1", kInitialSchemaV1Sql},
       Migration{2, "baseline_meta_v2", kBaselineMetaV2Sql},
       Migration{3, "alert_claims_v3", kAlertClaimsV3Sql},
+      Migration{4, "session_fk_and_indexes_v4", kSessionFkAndIndexesV4Sql},
   };
   return migrations;
 }
@@ -364,6 +389,31 @@ Result<MigrationResult> migrate(Database& db, const std::vector<Migration>& migr
     if (!transaction) {
       return fail_migration(Status::error(transaction.error().code, transaction.error().message),
                             migration);
+    }
+
+    // Another migrator may have applied this migration between our initial
+    // version read and acquiring the write transaction. Re-check inside the
+    // transaction and skip duplicates safely.
+    {
+      Result<Statement> already = db.prepare(
+          "SELECT 1 FROM schema_migrations WHERE version = ?1");
+      if (!already) {
+        return fail_migration(
+            Status::error(already.error().code, already.error().message), migration);
+      }
+      already.value().bind(1, static_cast<std::int64_t>(migration.version));
+      bool has_row = false;
+      const Status stepped = already.value().step(has_row);
+      if (!stepped) {
+        return fail_migration(stepped, migration);
+      }
+      if (has_row) {
+        const Status commit = transaction.value().commit();
+        if (!commit) {
+          return fail_migration(commit, migration);
+        }
+        continue;
+      }
     }
 
     Status apply = db.exec(migration.sql);

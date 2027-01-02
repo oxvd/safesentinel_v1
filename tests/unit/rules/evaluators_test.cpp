@@ -88,6 +88,13 @@ TEST(ZonePresenceEvaluatorTest, RequiresConfirmedClassDwellAndConfidence) {
   moving[0].speed_norm = 0.005F;
   context = make_context(moving, rule, zones, 4000);
   EXPECT_TRUE(evaluator->evaluate(context).matched);
+
+  // The stationary speed gate uses the configured max_speed_norm (0.008),
+  // not a hard-coded 0.01.
+  moving[0].speed_norm = 0.009F;
+  EXPECT_FALSE(evaluator->evaluate(make_context(moving, rule, zones, 4000)).matched);
+  rule.params.max_speed_norm = 0.02;
+  EXPECT_TRUE(evaluator->evaluate(make_context(moving, rule, zones, 4000)).matched);
 }
 
 TEST(LoiteringEvaluatorTest, ChecksDwellDisplacementSpeedAndWorldRadius) {
@@ -121,19 +128,43 @@ TEST(LoiteringEvaluatorTest, ChecksDwellDisplacementSpeedAndWorldRadius) {
 
   const Homography homography = test_homography();
   rule.params.max_radius_world = 1.0;
+  const auto world_evaluator = make_evaluator(rule);
   tracks[0].anchor_x = 0.51F;
   tracks[0].anchor_y = 0.5F;
+  tracks[0].zone_dwell.at("bay").entered_mono_ms = 0;
   tracks[0].zone_dwell.at("bay").entry_anchor_x = 0.5F;
   tracks[0].zone_dwell.at("bay").entry_anchor_y = 0.5F;
   context = make_context(tracks, rule, zones, 60000);
   context.homography = &homography;
-  signal = evaluator->evaluate(context);
+  signal = world_evaluator->evaluate(context);
   ASSERT_TRUE(signal.matched);
   EXPECT_NEAR(signal.metrics.at("displacement_m").get<double>(), 0.01 * (10.0 / 0.6), 1e-3);
   tracks[0].anchor_x = 0.6F;
   context = make_context(tracks, rule, zones, 60000);
   context.homography = &homography;
-  EXPECT_FALSE(evaluator->evaluate(context).matched);  // ~1.67 m >= 1.0 m
+  EXPECT_FALSE(world_evaluator->evaluate(context).matched);  // ~1.67 m >= 1.0 m
+}
+
+TEST(LoiteringEvaluatorTest, ResetsAnchorAndTimerAfterLeavingRadius) {
+  RuleDefinition rule = make_rule(RuleType::loitering, "loiter", {"bay"}, {"person"});
+  rule.params.min_dwell_seconds = 10.0;
+  rule.params.max_radius_norm = 0.08F;
+  const std::vector<ZoneRuleView> zones{make_zone("bay", 0.1F, 0.1F, 0.9F, 0.9F)};
+  const auto evaluator = make_evaluator(rule);
+  Track track = make_track(3, "person", 0.2F, 0.2F, TrackState::confirmed, 0.001F);
+  set_zone_dwell(track, "bay", 0, 0.2F, 0.2F);
+  std::vector<Track> tracks{track};
+  ASSERT_TRUE(evaluator->evaluate(make_context(tracks, rule, zones, 10000)).matched);
+
+  // Leaves radius (but stays in zone): anchor/timer restart at new position.
+  tracks[0].anchor_x = 0.5F;
+  tracks[0].anchor_y = 0.5F;
+  EXPECT_FALSE(evaluator->evaluate(make_context(tracks, rule, zones, 11000)).matched);
+  EXPECT_FALSE(evaluator->evaluate(make_context(tracks, rule, zones, 15000)).matched);
+  const RuleSignal signal = evaluator->evaluate(make_context(tracks, rule, zones, 22000));
+  ASSERT_TRUE(signal.matched);
+  EXPECT_NEAR(signal.metrics.at("dwell_seconds").get<double>(), 11.0, 1e-9);
+  EXPECT_NEAR(signal.metrics.at("anchor")[0].get<double>(), 0.5, 1e-9);
 }
 
 TEST(StationaryEvaluatorTest, AccumulatesDwellAndDefaultsToNormalizedSpeed) {
@@ -422,21 +453,33 @@ TEST(ProximityEvaluatorTest, RequiresSharedZoneDistanceMotionAndDwell) {
   context.secondary_track = 1;
   EXPECT_FALSE(evaluator->evaluate(context).matched);  // pair memory reset
 
-  // Stationary vehicle does not qualify unless relative speed does.
+  // Stationary vehicle qualifies when require_vehicle_moving is false
+  // (default) and no relative-speed gate is configured.
   auto stopped = tracks;
   stopped[0].speed_norm = 0.0F;
   stopped[0].velocity_x = 0.0F;
   stopped[1].speed_norm = 0.005F;
   stopped[1].velocity_x = 0.0F;
+  const auto stationary_evaluator = make_evaluator(rule);
   context = make_context(stopped, rule, zones, 2000);
   context.secondary_track = 1;
-  EXPECT_FALSE(evaluator->evaluate(context).matched);
+  EXPECT_FALSE(stationary_evaluator->evaluate(context).matched);  // dwell 0
   context = make_context(stopped, rule, zones, 2300);
   context.secondary_track = 1;
-  EXPECT_FALSE(evaluator->evaluate(context).matched);
+  ASSERT_TRUE(stationary_evaluator->evaluate(context).matched);
+
+  // Configuring rel_speed_min requires relative motion even when
+  // require_vehicle_moving=false.
+  rule.params.rel_speed_min = 0.015;
+  const auto relative_gate = make_evaluator(rule);
+  context = make_context(stopped, rule, zones, 2500);
+  context.secondary_track = 1;
+  EXPECT_FALSE(relative_gate->evaluate(context).matched);
+  context = make_context(stopped, rule, zones, 2900);
+  context.secondary_track = 1;
+  EXPECT_FALSE(relative_gate->evaluate(context).matched);
 
   // Relative speed qualifies when rel_speed_min is configured.
-  rule.params.rel_speed_min = 0.015;
   auto opposing = stopped;
   opposing[0].velocity_x = -0.02F;
   opposing[0].speed_norm = 0.02F;
@@ -457,6 +500,33 @@ TEST(ProximityEvaluatorTest, RequiresSharedZoneDistanceMotionAndDwell) {
   context = make_context(opposing, rule, zones, 4300);
   context.secondary_track = 1;
   EXPECT_FALSE(moving_required->evaluate(context).matched);
+}
+
+TEST(ProximityEvaluatorTest, PairMemoryExpiresWhenPairDisappears) {
+  RuleDefinition rule = make_rule(RuleType::proximity, "near", {"bay"}, {"person"});
+  rule.params.class_b = {"truck"};
+  rule.params.max_distance_norm = 0.06F;
+  rule.params.proximity_min_dwell_seconds = 0.3;
+  rule.params.ignore_lost_ms = 500;
+  const std::vector<ZoneRuleView> zones{make_zone("bay", 0.2F, 0.2F, 0.8F, 0.8F)};
+  const auto evaluator = make_evaluator(rule);
+  std::vector<Track> tracks{make_track(1, "person", 0.5F, 0.5F),
+                            make_track(2, "truck", 0.53F, 0.5F)};
+  RuleContext context = make_context(tracks, rule, zones, 1000);
+  context.secondary_track = 1;
+  EXPECT_FALSE(evaluator->evaluate(context).matched);
+  context = make_context(tracks, rule, zones, 1300);
+  context.secondary_track = 1;
+  ASSERT_TRUE(evaluator->evaluate(context).matched);
+
+  // The pair is absent for longer than ignore_lost_ms (e.g. partner removed
+  // from the track list); next sighting must restart the pair timer.
+  context = make_context(tracks, rule, zones, 3000);
+  context.secondary_track = 1;
+  EXPECT_FALSE(evaluator->evaluate(context).matched);
+  context = make_context(tracks, rule, zones, 3300);
+  context.secondary_track = 1;
+  ASSERT_TRUE(evaluator->evaluate(context).matched);
 }
 
 TEST(ProximityEvaluatorTest, LostTracksHaveAGracePeriodAndSharedZoneIsRequired) {
@@ -620,6 +690,17 @@ TEST(LineCrossingEvaluatorTest, DetectsDirectionOncePerSegmentAndFiltersRules) {
   std::vector<Track> miss{track};
   miss[0].trajectory = {{0.3F, 0.5F, 100}, {0.4F, 0.5F, 200}};
   EXPECT_FALSE(evaluator->evaluate(make_context(miss, rule, zones, 200)).matched);
+
+  // Arriving on the line is not itself a crossing; crossing after touching
+  // the line fires once via the last off-line anchor.
+  std::vector<Track> touch{track};
+  touch[0].trajectory = {{0.4F, 0.5F, 100}, {0.5F, 0.5F, 200}};
+  evaluator = make_evaluator(rule);
+  EXPECT_FALSE(evaluator->evaluate(make_context(touch, rule, zones, 200)).matched);
+  touch[0].trajectory.push_back({0.6F, 0.5F, 300});
+  signal = evaluator->evaluate(make_context(touch, rule, zones, 300));
+  ASSERT_TRUE(signal.matched);
+  EXPECT_NEAR(signal.metrics.at("point")[0].get<double>(), 0.5, 1e-6);
 }
 
 TEST(BaselineAnomalyEvaluatorTest, FiresOnlyOnWarmedUpSignificantDelta) {

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 using sentinel::track::maximize_assignment;
@@ -99,4 +100,11 @@ TEST(HungarianTest, FindsOptimalOnRandomizedMatrices) {
   EXPECT_EQ(assignment[0], 3);
   EXPECT_EQ(assignment[2], 0);
   EXPECT_NEAR(total_weight(weights, assignment), 0.9 + 0.5 + 0.8, 1e-12);
+}
+
+TEST(HungarianTest, RejectsRaggedMatrices) {
+  const std::vector<std::vector<double>> ragged{{1.0, 2.0}, {3.0}};
+  EXPECT_THROW(maximize_assignment(ragged), std::invalid_argument);
+  const std::vector<std::vector<double>> empty_then_data{{}, {1.0}};
+  EXPECT_THROW(maximize_assignment(empty_then_data), std::invalid_argument);
 }

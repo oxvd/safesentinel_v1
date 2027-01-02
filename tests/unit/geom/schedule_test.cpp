@@ -308,3 +308,29 @@ TEST(ScheduleTest, CompileValidatesInputs) {
     ASSERT_FALSE(compiled.ok());
   }
 }
+
+TEST(ScheduleTest, RejectsReservedIdMalformedDatesAndBadWindows) {
+  {
+    ScheduleSpec bad = overnight_spec();
+    bad.id = "always";
+    const auto compiled = Schedule::compile(bad);
+    ASSERT_FALSE(compiled.ok());
+    EXPECT_EQ(compiled.error().code, ErrorCode::invalid_argument);
+  }
+  {
+    ScheduleSpec bad = overnight_spec();
+    bad.exclude_dates.insert("2026-02-30");
+    ASSERT_FALSE(Schedule::compile(bad).ok());
+  }
+  {
+    ScheduleSpec bad = overnight_spec();
+    bad.include_dates.insert("not-a-date");
+    ASSERT_FALSE(Schedule::compile(bad).ok());
+  }
+  {
+    ScheduleSpec bad = overnight_spec();
+    bad.full_day = true;
+    bad.windows = {ScheduleWindow{0, 1440}};
+    ASSERT_FALSE(Schedule::compile(bad).ok());
+  }
+}

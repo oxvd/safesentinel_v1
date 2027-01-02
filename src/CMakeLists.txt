@@ -15,6 +15,7 @@ add_library(sentinel_core STATIC
   core/atomic_file.cpp
   core/secrets.cpp
   core/system_stats.cpp
+  desktop/desktop_policy.cpp
 )
 add_library(sentinel::core ALIAS sentinel_core)
 target_include_directories(sentinel_core

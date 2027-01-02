@@ -36,9 +36,9 @@ LineSide classify_side(const LineSegment& line, const Vec2& point, double epsilo
 bool segments_intersect(const LineSegment& first, const LineSegment& second);
 
 // Detects whether the anchor movement `previous -> current` crosses the gate
-// segment with a strict side change and the intersection lies within the gate
-// segment. A movement starting exactly on the line does not count (avoids
-// double counting); arriving exactly on the line counts once.
+// segment with a strict opposite-side change and the intersection lies within
+// the gate segment. Movements starting or ending on the line (or along it) do
+// not count as a crossing.
 LineCrossingKind detect_line_crossing(const LineSegment& gate, const Vec2& previous,
                                       const Vec2& current);
 

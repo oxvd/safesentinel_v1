@@ -24,6 +24,8 @@
 #include <nlohmann/json.hpp>
 
 #include "app/runtime.hpp"
+#include "core/atomic_file.hpp"
+#include "desktop/desktop_policy.hpp"
 
 namespace sentinel::desktop {
 namespace {
@@ -98,37 +100,6 @@ std::string truncate_utf8(const std::string& text, std::size_t max_chars) {
     return text.substr(0, utf8_prefix_bytes(text, max_chars));
   }
   return text.substr(0, utf8_prefix_bytes(text, max_chars - 3U)) + "...";
-}
-
-std::string compute_origin(const std::string& url) {
-  const std::size_t scheme_end = url.find("://");
-  if (scheme_end == std::string::npos) {
-    return {};
-  }
-  const std::size_t authority_start = scheme_end + 3;
-  const std::size_t path_start = url.find_first_of("/?#", authority_start);
-  if (path_start == std::string::npos) {
-    return url;
-  }
-  return url.substr(0, path_start);
-}
-
-bool same_origin(const std::string& origin, const std::string& uri) {
-  if (origin.empty() || uri.size() < origin.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < origin.size(); ++i) {
-    const auto left = static_cast<unsigned char>(origin[i]);
-    const auto right = static_cast<unsigned char>(uri[i]);
-    if (std::tolower(left) != std::tolower(right)) {
-      return false;
-    }
-  }
-  if (uri.size() == origin.size()) {
-    return true;
-  }
-  const char next = uri[origin.size()];
-  return next == '/' || next == '?' || next == '#';
 }
 
 std::string sanitize_file_name(const std::string& input) {
@@ -220,6 +191,8 @@ class DesktopShell {
   static void on_title_changed(GObject* object, GParamSpec* spec, gpointer user_data);
   static gboolean on_load_failed(WebKitWebView* webview, WebKitLoadEvent load_event,
                                  gchar* failing_uri, GError* error, gpointer user_data);
+  static gboolean on_decide_policy(WebKitWebView* webview, WebKitPolicyDecision* decision,
+                                   WebKitPolicyDecisionType decision_type, gpointer user_data);
   static void on_load_changed(WebKitWebView* webview, WebKitLoadEvent load_event,
                               gpointer user_data);
   static gboolean on_permission_request(WebKitWebView* webview,
@@ -587,16 +560,9 @@ bool DesktopShell::seed_config_file() const {
     text = document.dump(2) + "\n";
   } catch (const std::exception&) {
   }
-  std::error_code dir_ec;
-  if (!config_path_.parent_path().empty()) {
-    std::filesystem::create_directories(config_path_.parent_path(), dir_ec);
-  }
-  std::ofstream output(config_path_, std::ios::binary | std::ios::trunc);
-  if (!output) {
-    return false;
-  }
-  output << text;
-  return output.good();
+  const sentinel::core::Status written =
+      sentinel::core::write_file_atomic(config_path_, text, /*owner_only=*/true);
+  return written.ok();
 }
 
 std::string DesktopShell::read_attach_setup_token() const {
@@ -627,7 +593,7 @@ bool DesktopShell::start_webview(AppWindow* window, WebKitWebView* related_view)
     }
     WebKitUserContentManager* manager = webkit_user_content_manager_new();
     g_signal_connect(manager, "script-message-received::safeSentinel", G_CALLBACK(on_script_message),
-                     this);
+                     window);
     (void)webkit_user_content_manager_register_script_message_handler(manager,
                                                                        kMessageHandlerName);
     webview = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context_,
@@ -646,6 +612,7 @@ bool DesktopShell::start_webview(AppWindow* window, WebKitWebView* related_view)
   window->webview = webview;
   g_signal_connect(webview, "notify::title", G_CALLBACK(on_title_changed), window);
   g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), window);
+  g_signal_connect(webview, "decide-policy", G_CALLBACK(on_decide_policy), window);
   g_signal_connect(webview, "load-changed", G_CALLBACK(on_load_changed), window);
   g_signal_connect(webview, "permission-request", G_CALLBACK(on_permission_request), window);
   g_signal_connect(webview, "create", G_CALLBACK(on_create_web_view), window);
@@ -838,8 +805,7 @@ GtkWidget* DesktopShell::handle_new_window(WebKitWebView* source_view,
     AppWindow* window = open_app_window(target, false, false, related);
     return window != nullptr ? window->webview : nullptr;
   }
-  if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0 ||
-      target.rfind("mailto:", 0) == 0) {
+  if (is_safe_external_url(target)) {
     (void)g_app_info_launch_default_for_uri(target.c_str(), nullptr, nullptr);
   }
   return nullptr;
@@ -1040,36 +1006,16 @@ bool DesktopShell::devtools_enabled() const {
 }
 
 bool DesktopShell::load_window_settings(int& x, int& y, int& w, int& h, bool& maximized) const {
-  const std::string text = read_text_file(settings_path_);
-  if (text.empty()) {
+  const auto settings = read_window_settings_file(settings_path_);
+  if (!settings.has_value()) {
     return false;
   }
-  try {
-    const json root = json::parse(text);
-    if (!root.contains("window") || !root.at("window").is_object()) {
-      return false;
-    }
-    const json& window = root.at("window");
-    if (!window.contains("x") || !window.contains("y") || !window.contains("width") ||
-        !window.contains("height")) {
-      return false;
-    }
-    const int sx = window.at("x").get<int>();
-    const int sy = window.at("y").get<int>();
-    const int sw = window.at("width").get<int>();
-    const int sh = window.at("height").get<int>();
-    if (sw < 800 || sh < 600 || sw > 20000 || sh > 20000) {
-      return false;
-    }
-    x = sx;
-    y = sy;
-    w = sw;
-    h = sh;
-    maximized = window.value("maximized", false);
-    return true;
-  } catch (const std::exception&) {
-    return false;
-  }
+  x = settings->x;
+  y = settings->y;
+  w = settings->width;
+  h = settings->height;
+  maximized = settings->maximized;
+  return true;
 }
 
 void DesktopShell::save_window_settings() const {
@@ -1084,31 +1030,16 @@ void DesktopShell::save_window_settings() const {
   gtk_window_get_position(GTK_WINDOW(main->window), &x, &y);
   gtk_window_get_size(GTK_WINDOW(main->window), &width, &height);
   const bool maximized = gtk_window_is_maximized(GTK_WINDOW(main->window)) != FALSE;
-  if (width < 400 || height < 300 || width > 20000 || height > 20000) {
+  if (width < 800 || height < 600 || width > 20000 || height > 20000) {
     return;
   }
-  json root = json::object();
-  const std::string existing = read_text_file(settings_path_);
-  if (!existing.empty()) {
-    try {
-      const json parsed = json::parse(existing);
-      if (parsed.is_object()) {
-        root = parsed;
-      }
-    } catch (const std::exception&) {
-    }
-  }
-  root["window"] = {{"x", static_cast<int>(x)},
-                    {"y", static_cast<int>(y)},
-                    {"width", static_cast<int>(width)},
-                    {"height", static_cast<int>(height)},
-                    {"maximized", maximized}};
-  std::error_code ec;
-  std::filesystem::create_directories(settings_path_.parent_path(), ec);
-  std::ofstream output(settings_path_, std::ios::binary | std::ios::trunc);
-  if (output) {
-    output << root.dump(2) << "\n";
-  }
+  WindowSettings settings;
+  settings.x = static_cast<int>(x);
+  settings.y = static_cast<int>(y);
+  settings.width = static_cast<int>(width);
+  settings.height = static_cast<int>(height);
+  settings.maximized = maximized;
+  (void)save_window_settings_file(settings_path_, settings);
 }
 
 void DesktopShell::show_main_window() {
@@ -1178,10 +1109,7 @@ bool DesktopShell::is_same_origin(const std::string& uri) const {
 }
 
 bool DesktopShell::is_guard_url(const std::string& url) const {
-  if (!is_same_origin(url)) {
-    return false;
-  }
-  return url.compare(origin_.size(), 6, "/guard") == 0;
+  return sentinel::desktop::is_guard_url(origin_, url);
 }
 
 void DesktopShell::quit() {
@@ -1262,6 +1190,34 @@ gboolean DesktopShell::on_load_failed(WebKitWebView* webview, WebKitLoadEvent lo
   return FALSE;
 }
 
+gboolean DesktopShell::on_decide_policy(WebKitWebView* webview, WebKitPolicyDecision* decision,
+                                        WebKitPolicyDecisionType decision_type,
+                                        gpointer user_data) {
+  (void)webview;
+  if (decision == nullptr) {
+    return FALSE;
+  }
+  if (decision_type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+    return FALSE;
+  }
+  auto* window = static_cast<AppWindow*>(user_data);
+  if (window == nullptr || window->shell == nullptr) {
+    webkit_policy_decision_ignore(decision);
+    return TRUE;
+  }
+  WebKitNavigationAction* action =
+      webkit_navigation_policy_decision_get_navigation_action(
+          WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+  WebKitURIRequest* request =
+      action != nullptr ? webkit_navigation_action_get_request(action) : nullptr;
+  const gchar* uri = request != nullptr ? webkit_uri_request_get_uri(request) : nullptr;
+  if (uri != nullptr && uri[0] != '\0' && window->shell->is_same_origin(uri)) {
+    return FALSE;
+  }
+  webkit_policy_decision_ignore(decision);
+  return TRUE;
+}
+
 void DesktopShell::on_load_changed(WebKitWebView* webview, WebKitLoadEvent load_event,
                                    gpointer user_data) {
   (void)webview;
@@ -1305,8 +1261,14 @@ void DesktopShell::on_web_process_terminated(WebKitWebView* webview,
 void DesktopShell::on_script_message(WebKitUserContentManager* manager,
                                      WebKitJavascriptResult* result, gpointer user_data) {
   (void)manager;
-  auto* shell = static_cast<DesktopShell*>(user_data);
-  if (shell == nullptr || result == nullptr) {
+  auto* window = static_cast<AppWindow*>(user_data);
+  if (window == nullptr || window->shell == nullptr || window->webview == nullptr ||
+      result == nullptr) {
+    return;
+  }
+  const gchar* source_uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(window->webview));
+  if (source_uri == nullptr || source_uri[0] == '\0' ||
+      !window->shell->is_same_origin(source_uri)) {
     return;
   }
   JSCValue* value = webkit_javascript_result_get_js_value(result);
@@ -1315,7 +1277,7 @@ void DesktopShell::on_script_message(WebKitUserContentManager* manager,
   }
   gchar* text = jsc_value_to_string(value);
   if (text != nullptr) {
-    shell->handle_web_message(text);
+    window->shell->handle_web_message(text);
     g_free(text);
   }
 }

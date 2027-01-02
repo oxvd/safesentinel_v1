@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -103,4 +105,26 @@ TEST(PrivacyMaskTest, MaskedCopyLeavesSourceUntouchedAndValidatesInput) {
   cv::Mat gray(10, 10, CV_8UC1);
   EXPECT_THROW(apply_privacy_masks(gray, masks, PrivacyMaskStage::analysis),
                std::invalid_argument);
+}
+
+TEST(PrivacyMaskTest, IgnoresNonFinitePolygonsAndClampsExtremeCoordinates) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  PrivacyMaskDefinition invalid = square_mask("nan", 0.1F, 0.1F, 0.9F, 0.9F, true, true);
+  invalid.polygon[1].x = nan;
+  cv::Mat frame = make_frame();
+  apply_privacy_masks(frame, {invalid}, PrivacyMaskStage::analysis);
+  EXPECT_TRUE(is_original(frame, 50, 50));
+
+  PrivacyMaskDefinition infinite = square_mask("inf", 0.1F, 0.1F, 0.9F, 0.9F, true, true);
+  infinite.polygon[2].y = -inf;
+  apply_privacy_masks(frame, {infinite}, PrivacyMaskStage::analysis);
+  EXPECT_TRUE(is_original(frame, 50, 50));
+
+  // Huge/negative finite coordinates are clamped to the frame without UB.
+  PrivacyMaskDefinition extreme = square_mask("extreme", -1e30F, -1e30F, 1e30F, 1e30F, true, true);
+  apply_privacy_masks(frame, {extreme}, PrivacyMaskStage::analysis);
+  EXPECT_TRUE(is_masked(frame, 0, 0));
+  EXPECT_TRUE(is_masked(frame, 99, 99));
+  EXPECT_TRUE(is_masked(frame, 50, 50));
 }

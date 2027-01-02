@@ -50,8 +50,14 @@ TEST(RedactTest, RedactsTelegramBotTokens) {
   EXPECT_EQ(text("https://api.telegram.org/bot123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendPhoto"),
             "https://api.telegram.org/***REDACTED***/sendPhoto");
   EXPECT_EQ(text("bot987654:abcdefghij"), "***REDACTED***");
+  EXPECT_EQ(text("token=bot987654:abcdefghij"), "token=***REDACTED***");
   // Too short after the colon to be a Telegram token: left untouched.
   EXPECT_EQ(text("bot42:short"), "bot42:short");
+  // Word-boundary guard: "bot" inside another word is not a bot token.
+  EXPECT_EQ(text("robot123:abcdefghij"), "robot123:abcdefghij");
+  EXPECT_EQ(text("my_bot123:abcdefghij"), "my_bot123:abcdefghij");
+  EXPECT_EQ(text("{\"word\":\"cabot123:abcdefghij\"}"),
+            "{\"word\":\"cabot123:abcdefghij\"}");
 }
 
 TEST(RedactTest, RedactsKeyValueAssignments) {

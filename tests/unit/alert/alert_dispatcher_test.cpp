@@ -454,6 +454,32 @@ TEST_F(AlertDispatcherTest, DispatchDeliversWebhooksAndTelegramWithRateLimit) {
   EXPECT_EQ(metrics_.gauge("alerts_outbox_pending").value_or(-1.0), 0.0);
 }
 
+TEST_F(AlertDispatcherTest, TelegramRateLimitDoesNotBlockDueWebhookRows) {
+  build_dispatcher();
+  http_->response.transport_ok = true;
+  http_->response.status = 200;
+  for (int i = 0; i < 20; ++i) {
+    const std::string id = "evt_tg_" + std::to_string(i);
+    add_event(id, "r_tg", "high", "2026-01-01T12:00:00.000Z");
+    dispatcher_->on_event_confirmed(id);
+  }
+  add_event("evt_hook_waiting", "r_hook", "high", "2026-01-01T12:00:00.000Z");
+  dispatcher_->on_event_confirmed("evt_hook_waiting");
+
+  // First batch hits the global Telegram 1 msg/s limit.
+  ASSERT_EQ(dispatcher_->dispatch_once(), 1);
+  auto hook_rows = alerts_for("evt_hook_waiting");
+  ASSERT_EQ(hook_rows.size(), 1U);
+  EXPECT_EQ(hook_rows[0].status, "pending");
+
+  // Still inside the Telegram rate-limit window: webhook row must not be
+  // head-of-line blocked by the remaining due Telegram rows.
+  EXPECT_EQ(dispatcher_->dispatch_once(), 1);
+  hook_rows = alerts_for("evt_hook_waiting");
+  ASSERT_EQ(hook_rows.size(), 1U);
+  EXPECT_EQ(hook_rows[0].status, "sent");
+}
+
 TEST_F(AlertDispatcherTest, RetryBackoffHonorsScheduleAndRetryAfter) {
   build_dispatcher();
   http_->response.transport_ok = false;
@@ -672,4 +698,52 @@ TEST_F(AlertDispatcherTest, ClipReadyAndClosedHooksRequireFlags) {
   EXPECT_TRUE(alerts_for("evt_flags2").empty());
   dispatcher_->on_clip_ready("evt_flags2");  // hook has send_clip_followup=false
   EXPECT_TRUE(alerts_for("evt_flags2").empty());
+}
+
+TEST_F(AlertDispatcherTest, ReconfigureReResolvesQueuedChannelsAndFailsRemovedOnes) {
+  build_dispatcher();
+  http_->response.transport_ok = true;
+  http_->response.status = 200;
+  add_event("evt_reconfig", "r_hook", "high", "2026-01-01T12:00:00.000Z");
+  dispatcher_->on_event_confirmed("evt_reconfig");
+  ASSERT_EQ(alerts_for("evt_reconfig").size(), 1U);
+  ASSERT_EQ(alerts_for("evt_reconfig")[0].status, "pending");
+
+  // Reconfigure while the row is still queued: delivery must use the new
+  // channel URL/secret (not the config snapshot captured at enqueue time).
+  json updated = base_document();
+  updated["alert_channels"]["hook"].erase("url_env");
+  updated["alert_channels"]["hook"].erase("secret_env");
+  updated["alert_channels"]["hook"]["url"] = "http://127.0.0.1:2/new-hook";
+  updated["alert_channels"]["hook"]["secret"] = "new-secret";
+  auto reparsed = parse_alert_runtime_config(updated, env_from({}));
+  ASSERT_TRUE(reparsed.ok()) << reparsed.error().describe();
+  dispatcher_->reconfigure(std::move(reparsed.value()),
+                           reparsed.value().site_name, reparsed.value().site_timezone);
+
+  EXPECT_EQ(dispatcher_->dispatch_once(), 1);
+  ASSERT_EQ(http_->requests.size(), 1U);
+  EXPECT_EQ(http_->requests[0].url, "http://127.0.0.1:2/new-hook");
+  auto rows = alerts_for("evt_reconfig");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0].status, "sent");
+
+  // A queued row for a channel removed by reconfigure fails permanently with a
+  // clear error instead of being retried against stale configuration.
+  add_event("evt_reconfig_removed", "r_hook", "high", "2026-01-01T12:01:00.000Z");
+  dispatcher_->on_event_confirmed("evt_reconfig_removed");
+  json removed = updated;
+  removed["alert_channels"].erase("hook");
+  auto reparsed_removed = parse_alert_runtime_config(removed, env_from({}));
+  ASSERT_TRUE(reparsed_removed.ok()) << reparsed_removed.error().describe();
+  dispatcher_->reconfigure(std::move(reparsed_removed.value()),
+                           reparsed_removed.value().site_name,
+                           reparsed_removed.value().site_timezone);
+  EXPECT_EQ(dispatcher_->dispatch_once(), 0);
+  rows = alerts_for("evt_reconfig_removed");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0].status, "failed_permanent");
+  ASSERT_TRUE(rows[0].last_error.has_value());
+  EXPECT_NE(rows[0].last_error->find("not configured"), std::string::npos);
+  EXPECT_EQ(http_->requests.size(), 1U);
 }

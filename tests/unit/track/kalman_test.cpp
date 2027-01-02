@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 using sentinel::track::BoxState;
 using sentinel::track::KalmanFilter;
@@ -89,4 +91,34 @@ TEST(KalmanTest, TracksSizeVelocity) {
   EXPECT_NEAR(filter.state().w, truth_w, 0.01F);
   EXPECT_NEAR(filter.state().vw, vw, 0.02F);
   EXPECT_NEAR(filter.state().cx, 0.5F, 0.01F);
+}
+
+TEST(KalmanTest, IgnoresNonFiniteInputsAndKeepsStateFinite) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  BoxState initial{0.4F, 0.5F, 0.2F, 0.3F, 0.0F, 0.0F, 0.0F, 0.0F};
+  KalmanFilter filter(initial);
+  // Non-finite/negative predictions are no-ops.
+  filter.predict(nan);
+  filter.predict(inf);
+  filter.predict(-1.0F);
+  EXPECT_FLOAT_EQ(filter.state().cx, 0.4F);
+  EXPECT_FLOAT_EQ(filter.last_dt_seconds(), 0.0F);
+  // Non-finite measurements are ignored.
+  filter.update(nan, 0.5F, 0.2F, 0.3F);
+  filter.update(0.5F, inf, 0.2F, 0.3F);
+  filter.update(0.5F, 0.5F, nan, 0.3F);
+  EXPECT_FLOAT_EQ(filter.state().cx, 0.4F);
+  EXPECT_TRUE(std::isfinite(filter.state().cy));
+  // Subsequent valid operations still work.
+  filter.predict(0.5F);
+  filter.update(0.45F, 0.5F, 0.2F, 0.3F);
+  EXPECT_TRUE(std::isfinite(filter.state().cx));
+  EXPECT_TRUE(std::isfinite(filter.state().vcx));
+
+  BoxState bad = initial;
+  bad.cx = nan;
+  EXPECT_THROW(KalmanFilter{bad}, std::invalid_argument);
+  EXPECT_THROW((KalmanFilter{initial, nan, 0.1F}), std::invalid_argument);
+  EXPECT_THROW((KalmanFilter{initial, 0.01F, -1.0F}), std::invalid_argument);
 }

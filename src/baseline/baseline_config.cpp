@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "core/crypto.hpp"
+#include "core/time.hpp"
 
 namespace sentinel::baseline {
 namespace {
@@ -207,6 +208,10 @@ core::Result<BaselineCameraConfig> build_baseline_camera_config(
   if (const auto site = document.find("site");
       site != document.end() && site->is_object()) {
     result.timezone = site->value("timezone", std::string("UTC"));
+    if (!core::is_valid_iana_timezone(result.timezone)) {
+      return config_error("site.timezone '" + result.timezone +
+                          "' is not a valid IANA timezone");
+    }
     if (const auto holidays = site->find("holidays");
         holidays != site->end() && holidays->is_array()) {
       for (const auto& holiday : *holidays) {

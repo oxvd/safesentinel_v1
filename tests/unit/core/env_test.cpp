@@ -2,26 +2,21 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
 void set_test_env(const char* name, const char* value) {
-#ifdef _WIN32
-  ASSERT_EQ(_putenv_s(name, value), 0);
-#else
-  ASSERT_EQ(setenv(name, value, 1), 0);
-#endif
+  ASSERT_TRUE(sentinel::core::set_env(name, value).ok());
 }
 
 void unset_test_env(const char* name) {
-#ifdef _WIN32
-  ASSERT_EQ(_putenv_s(name, ""), 0);
-#else
-  ASSERT_EQ(unsetenv(name), 0);
-#endif
+  ASSERT_TRUE(sentinel::core::unset_env(name).ok());
 }
 
 class ScopedEnv {
@@ -54,6 +49,33 @@ TEST(EnvTest, ReturnsNulloptWhenUnset) {
   ScopedEnv scope("SENTINEL_TEST_ENV_UNSET", nullptr);
   EXPECT_FALSE(sentinel::core::read_env("SENTINEL_TEST_ENV_UNSET").has_value());
   EXPECT_FALSE(sentinel::core::read_env("").has_value());
+}
+
+TEST(EnvTest, RejectsInvalidNamesAndSupportsConcurrentAccess) {
+  EXPECT_EQ(sentinel::core::set_env("", "x").error().code,
+            sentinel::core::ErrorCode::invalid_argument);
+  EXPECT_EQ(sentinel::core::set_env("BAD=NAME", "x").error().code,
+            sentinel::core::ErrorCode::invalid_argument);
+  EXPECT_EQ(sentinel::core::read_env("BAD=NAME").has_value(), false);
+  ScopedEnv scope("SENTINEL_TEST_ENV_CONCURRENT", "initial");
+  std::atomic<bool> stop{false};
+  std::thread writer([&] {
+    for (int i = 0; i < 2000; ++i) {
+      (void)sentinel::core::set_env("SENTINEL_TEST_ENV_CONCURRENT",
+                                    i % 2 == 0 ? "value-even" : "value-odd");
+    }
+    stop.store(true);
+  });
+  std::thread reader([&] {
+    while (!stop.load()) {
+      const auto value = sentinel::core::read_env("SENTINEL_TEST_ENV_CONCURRENT");
+      if (value.has_value()) {
+        EXPECT_TRUE(*value == "initial" || *value == "value-even" || *value == "value-odd");
+      }
+    }
+  });
+  writer.join();
+  reader.join();
 }
 
 TEST(EnvTest, DistinguishesEmptyValueFromUnset) {

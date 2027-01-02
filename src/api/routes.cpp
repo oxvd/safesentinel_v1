@@ -33,6 +33,7 @@
 #include "baseline/baseline_service.hpp"
 #include "core/atomic_file.hpp"
 #include "core/config.hpp"
+#include "core/crypto.hpp"
 #include "core/logging.hpp"
 #include "core/metrics.hpp"
 #include "core/redact.hpp"
@@ -384,6 +385,57 @@ bool read_binary(const std::filesystem::path& path, std::string& out) {
 std::string read_text_or_empty(const std::filesystem::path& path) {
   std::string out;
   (void)read_binary(path, out);
+  return out;
+}
+
+// Reads at most the last `max_bytes` of a file. When starting mid-file, the
+// leading partial line is dropped so callers never observe a torn JSON record.
+std::string read_file_tail(const std::filesystem::path& path, std::size_t max_bytes) {
+  if (max_bytes == 0) {
+    return {};
+  }
+  std::ifstream stream(path, std::ios::binary | std::ios::ate);
+  if (!stream) {
+    return {};
+  }
+  const std::streamoff end = stream.tellg();
+  if (end <= 0) {
+    return {};
+  }
+  const std::uintmax_t size = static_cast<std::uintmax_t>(end);
+  const std::uintmax_t start = size > max_bytes ? size - max_bytes : 0;
+  stream.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+  if (!stream) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(size - start), '\0');
+  if (!out.empty()) {
+    stream.read(out.data(), static_cast<std::streamsize>(out.size()));
+    out.resize(static_cast<std::size_t>(stream.gcount()));
+  }
+  if (start > 0) {
+    const std::size_t newline = out.find('\n');
+    if (newline == std::string::npos) {
+      return {};
+    }
+    out.erase(0, newline + 1);
+  }
+  return out;
+}
+
+// Reads up to `max_bytes` from the start of a file and reports truncation.
+std::string read_text_bounded(const std::filesystem::path& path, std::size_t max_bytes,
+                              bool& truncated) {
+  truncated = false;
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream || max_bytes == 0) {
+    return {};
+  }
+  std::string out(max_bytes, '\0');
+  stream.read(out.data(), static_cast<std::streamsize>(out.size()));
+  const std::streamsize got = stream.gcount();
+  out.resize(got > 0 ? static_cast<std::size_t>(got) : 0U);
+  truncated = stream.peek() != std::char_traits<char>::eof();
   return out;
 }
 
@@ -2543,7 +2595,9 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
       min_level = static_cast<int>(level);
     }
     const std::filesystem::path log_file = ctx.data_dir / "logs" / "sentinel.log";
-    std::string content = read_text_or_empty(log_file);
+    // Bounded reverse tail scan: at most 4 MiB is read regardless of log size.
+    constexpr std::size_t kMaxLogTailBytes = 4U * 1024U * 1024U;
+    const std::string content = read_file_tail(log_file, kMaxLogTailBytes);
     std::vector<std::string_view> lines;
     std::size_t pos = 0;
     while (pos < content.size()) {
@@ -2649,14 +2703,18 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
                json models_json;
                models_json["models"] = document.contains("models") ? document.at("models")
                                                                      : json::object();
-               models_json["manifest"] = read_text_or_empty(ctx.data_dir / "models" / "manifest.json");
+               // Bound every potentially large diagnostics input so the request
+               // worker cannot be blocked indefinitely by a huge file or DB row.
+               constexpr std::size_t kMaxManifestBytes = 256U * 1024U;
+               bool manifest_truncated = false;
+               models_json["manifest"] = read_text_bounded(
+                   ctx.data_dir / "models" / "manifest.json", kMaxManifestBytes,
+                   manifest_truncated);
+               models_json["manifest_truncated"] = manifest_truncated;
                entries.push_back(ZipEntry{"models.json", models_json.dump(2) + "\n"});
-               std::string log_content = read_text_or_empty(ctx.data_dir / "logs" / "sentinel.log");
-               // Keep only the last 200 KB of the log for the bundle.
                constexpr std::size_t kMaxLogBytes = 200U * 1024U;
-               if (log_content.size() > kMaxLogBytes) {
-                 log_content.erase(0, log_content.size() - kMaxLogBytes);
-               }
+               std::string log_content =
+                   read_file_tail(ctx.data_dir / "logs" / "sentinel.log", kMaxLogBytes);
                entries.push_back(ZipEntry{"logs/sentinel.log", std::move(log_content)});
                const std::string archive = build_zip(entries);
                audit_action(ctx, context->user.username, "system.diagnostics",
@@ -2707,42 +2765,62 @@ void register_routes(httplib::Server& server, ApiContext& ctx) {
     if (!manifest.empty()) {
       models_json["manifest"] = manifest;
     }
-    std::vector<ZipEntry> entries;
-    ZipEntry db_entry;
-    db_entry.name = "sentinel.db";
-    if (!read_binary(db_backup, db_entry.data)) {
-      fail("cannot read staged database backup");
-      return;
-    }
-    entries.push_back(std::move(db_entry));
-    entries.push_back(ZipEntry{"configs/sentinel.json", ctx.config->export_redacted_text()});
-    entries.push_back(ZipEntry{"models/manifest.json", models_json.dump(2) + "\n"});
-    entries.push_back(ZipEntry{
-        "backup_meta.json",
+    const std::string backup_meta =
         json{{"created_at_utc", core::format_utc_ms(now)},
              {"config_version", ctx.config->version()},
              {"schema_version", "1.0"},
              {"version", ctx.version}}
             .dump(2) +
-            "\n"});
-    const std::string archive = build_zip(entries);
+        "\n";
+    // Stream entries straight from disk into a private temporary ZIP; the
+    // database is never loaded into memory as one contiguous buffer.
+    std::vector<ZipSource> sources;
+    sources.push_back(ZipSource{"sentinel.db", {}, db_backup});
+    sources.push_back(
+        ZipSource{"configs/sentinel.json", ctx.config->export_redacted_text(), {}});
+    sources.push_back(ZipSource{"models/manifest.json", models_json.dump(2) + "\n", {}});
+    sources.push_back(ZipSource{"backup_meta.json", backup_meta, {}});
     const std::filesystem::path archive_path =
         ctx.data_dir / "backup" / ("sentinel-" + stamp + ".zip");
+    std::string suffix;
+    if (const auto random = core::crypto::random_hex(8)) {
+      suffix = random.value();
+    } else {
+      suffix = std::to_string(now);
+    }
+    const std::filesystem::path temp_archive =
+        archive_path.parent_path() / (".sentinel-backup-" + stamp + "-" + suffix + ".tmp");
+    const core::Status staged =
+        core::write_file_atomic(temp_archive, std::string_view{}, /*owner_only=*/true);
+    if (!staged) {
+      fail("cannot create backup archive staging file: " + staged.error().message);
+      return;
+    }
+    const auto built = build_zip_file(temp_archive, sources);
+    if (!built) {
+      std::error_code cleanup;
+      std::filesystem::remove(temp_archive, cleanup);
+      fail("cannot build backup archive: " + built.error().message);
+      return;
+    }
     const core::Status archive_written =
-        core::write_file_atomic(archive_path, archive, /*owner_only=*/true);
+        core::replace_file_atomic(temp_archive, archive_path);
     if (!archive_written) {
+      std::error_code cleanup;
+      std::filesystem::remove(temp_archive, cleanup);
       fail("cannot write backup archive: " + archive_written.error().message);
       return;
     }
     prune_backup_archives(archive_path.parent_path(), kBackupRetentionCount);
     std::filesystem::remove_all(temp_dir, ec);
     audit_action(ctx, context->user.username, "system.backup",
-                 json{{"archive", archive_path.filename().string()}, {"bytes", archive.size()}},
+                 json{{"archive", archive_path.filename().string()},
+                      {"bytes", built.value()}},
                  req);
     res.status = 200;
     res.set_header("Content-Disposition",
                    "attachment; filename=\"sentinel-backup-" + stamp + ".zip\"");
-    res.set_content(archive, "application/zip");
+    res.set_file_content(archive_path.string(), "application/zip");
   });
 
   server.Post("/api/system/restore", [&ctx](const httplib::Request& req, httplib::Response& res) {

@@ -44,31 +44,32 @@ const float* LetterboxPreprocessor::preprocess(const cv::Mat& bgr, PreprocessMet
   const int in_w = spec_.input_width;
   const int in_h = spec_.input_height;
   const bool stretch = spec_.resize_mode == ResizeMode::stretch;
-  const double scale_x = stretch
-                             ? static_cast<double>(in_w) / static_cast<double>(src_w)
-                             : std::min(static_cast<double>(in_w) / src_w,
-                                        static_cast<double>(in_h) / src_h);
-  const double scale_y = stretch
-                             ? static_cast<double>(in_h) / static_cast<double>(src_h)
-                             : scale_x;
+  const double letterbox_scale =
+      std::min(static_cast<double>(in_w) / static_cast<double>(src_w),
+               static_cast<double>(in_h) / static_cast<double>(src_h));
   int dst_w = in_w;
   int dst_h = in_h;
   int pad_x = 0;
   int pad_y = 0;
   if (!stretch) {
-    dst_w = std::clamp(static_cast<int>(std::lround(src_w * scale_x)), 1, in_w);
-    dst_h = std::clamp(static_cast<int>(std::lround(src_h * scale_y)), 1, in_h);
+    dst_w = std::clamp(static_cast<int>(std::lround(src_w * letterbox_scale)), 1, in_w);
+    dst_h = std::clamp(static_cast<int>(std::lround(src_h * letterbox_scale)), 1, in_h);
     pad_x = (in_w - dst_w) / 2;
     pad_y = (in_h - dst_h) / 2;
   }
+  // Record the scale that was actually applied to the rounded destination
+  // size, not the pre-rounded ideal scale, so boxes map back without a
+  // sub-pixel systematic offset.
+  const double applied_scale_x = static_cast<double>(dst_w) / static_cast<double>(src_w);
+  const double applied_scale_y = static_cast<double>(dst_h) / static_cast<double>(src_h);
 
   meta.source_width = src_w;
   meta.source_height = src_h;
   meta.input_width = in_w;
   meta.input_height = in_h;
-  meta.scale = static_cast<float>(std::min(scale_x, scale_y));
-  meta.scale_x = static_cast<float>(scale_x);
-  meta.scale_y = static_cast<float>(scale_y);
+  meta.scale = static_cast<float>(std::min(applied_scale_x, applied_scale_y));
+  meta.scale_x = static_cast<float>(applied_scale_x);
+  meta.scale_y = static_cast<float>(applied_scale_y);
   meta.pad_x = static_cast<float>(pad_x);
   meta.pad_y = static_cast<float>(pad_y);
 

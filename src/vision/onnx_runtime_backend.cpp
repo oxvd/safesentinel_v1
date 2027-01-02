@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <exception>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -42,9 +44,20 @@ bool outputs_are_finite(const std::vector<Ort::Value>& outputs) {
 
 }  // namespace
 
+namespace {
+
+const DetectorModel& require_model(const std::shared_ptr<DetectorModel>& model) {
+  if (!model) {
+    throw std::invalid_argument("OnnxRuntimeBackend requires a loaded DetectorModel");
+  }
+  return *model;
+}
+
+}  // namespace
+
 OnnxRuntimeBackend::OnnxRuntimeBackend(std::shared_ptr<DetectorModel> model)
     : model_(std::move(model)),
-      preprocessor_(make_preprocess_spec(model_->spec())),
+      preprocessor_(make_preprocess_spec(require_model(model_).spec())),
       memory_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)) {
   input_names_.push_back(model_->primary_input_name().c_str());
   if (model_->expects_target_sizes()) {
@@ -56,39 +69,38 @@ OnnxRuntimeBackend::OnnxRuntimeBackend(std::shared_ptr<DetectorModel> model)
 }
 
 std::vector<Detection> OnnxRuntimeBackend::detect(const cv::Mat& frame) {
-  PreprocessMeta meta;
-  const float* input_data = preprocessor_.preprocess(frame, meta);
-  std::vector<Ort::Value> inputs;
-  inputs.reserve(2);
-  const std::array<std::int64_t, 4> image_shape =
-      model_->spec().layout == TensorLayout::nchw
-          ? std::array<std::int64_t, 4>{1, 3, meta.input_height, meta.input_width}
-          : std::array<std::int64_t, 4>{1, meta.input_height, meta.input_width, 3};
-  inputs.push_back(Ort::Value::CreateTensor<float>(
-      memory_info_, const_cast<float*>(input_data), preprocessor_.tensor_elements(),
-      image_shape.data(), image_shape.size()));
-  if (model_->expects_target_sizes()) {
-    target_sizes_[0] = meta.input_width;
-    target_sizes_[1] = meta.input_height;
-    const std::int64_t sizes_shape[2] = {1, 2};
-    inputs.push_back(Ort::Value::CreateTensor<std::int64_t>(
-        memory_info_, target_sizes_, 2, sizes_shape, 2));
-  }
-  std::vector<Ort::Value> outputs;
   try {
-    outputs = model_->session().Run(Ort::RunOptions{nullptr}, input_names_.data(),
-                                    inputs.data(), inputs.size(), output_names_.data(),
-                                    output_names_.size());
-  } catch (const Ort::Exception&) {
+    PreprocessMeta meta;
+    const float* input_data = preprocessor_.preprocess(frame, meta);
+    std::vector<Ort::Value> inputs;
+    inputs.reserve(2);
+    const std::array<std::int64_t, 4> image_shape =
+        model_->spec().layout == TensorLayout::nchw
+            ? std::array<std::int64_t, 4>{1, 3, meta.input_height, meta.input_width}
+            : std::array<std::int64_t, 4>{1, meta.input_height, meta.input_width, 3};
+    inputs.push_back(Ort::Value::CreateTensor<float>(
+        memory_info_, const_cast<float*>(input_data), preprocessor_.tensor_elements(),
+        image_shape.data(), image_shape.size()));
+    if (model_->expects_target_sizes()) {
+      target_sizes_[0] = meta.input_width;
+      target_sizes_[1] = meta.input_height;
+      const std::int64_t sizes_shape[2] = {1, 2};
+      inputs.push_back(Ort::Value::CreateTensor<std::int64_t>(
+          memory_info_, target_sizes_, 2, sizes_shape, 2));
+    }
+    std::vector<Ort::Value> outputs =
+        model_->session().Run(Ort::RunOptions{nullptr}, input_names_.data(), inputs.data(),
+                              inputs.size(), output_names_.data(), output_names_.size());
+    if (!outputs_are_finite(outputs)) {
+      ++decode_errors_;
+      return {};
+    }
+    ++inference_count_;
+    return model_->adapter().decode(outputs, meta);
+  } catch (const std::exception&) {
     ++decode_errors_;
     return {};
   }
-  if (!outputs_are_finite(outputs)) {
-    ++decode_errors_;
-    return {};
-  }
-  ++inference_count_;
-  return model_->adapter().decode(outputs, meta);
 }
 
 }  // namespace sentinel::vision

@@ -163,6 +163,10 @@ TEST(SqliteTest, ReportsExecPrepareAndPragmaErrors) {
   const auto bad_pragma = db.pragma("journal_mode; DROP TABLE x");
   EXPECT_FALSE(bad_pragma.ok());
   EXPECT_EQ(bad_pragma.error().code, ErrorCode::invalid_argument);
+
+  const auto spaced_pragma = db.pragma("journal_mode WAL");
+  EXPECT_FALSE(spaced_pragma.ok());
+  EXPECT_EQ(spaced_pragma.error().code, ErrorCode::invalid_argument);
 }
 
 TEST(SqliteTest, StatementMisuseThrowsForProgrammingErrors) {

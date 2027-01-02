@@ -1273,3 +1273,80 @@ TEST_F(EvidenceServiceTest, EndEventAfterClipFinalizedIsIgnored) {
   ASSERT_TRUE(fetched.ok() && fetched.value().has_value());
   EXPECT_EQ(fetched.value()->clip_status, "ready");
 }
+
+TEST_F(EvidenceServiceTest, UsesInjectedUtcClockForEvidenceTimestamps) {
+  EvidenceSettings settings = default_settings();
+  settings.post_seconds = 0.0;
+  const std::int64_t fixed_ms =
+      sentinel::core::parse_utc_ms("2026-05-01T12:34:56.789Z").value();
+  auto options = base_options(settings);
+  options.now_utc_ms = [fixed_ms] { return fixed_ms; };
+  options.encoders.push_back(std::make_unique<StubClipEncoder>());
+  service_ = std::make_unique<EvidenceService>(std::move(options));
+  service_->configure_camera(camera_context(settings));
+  ASSERT_TRUE(service_->start().ok());
+  offer(0, kBase - 200, 1, true);
+  service_->flush();
+  ASSERT_TRUE(event_repo_->insert(make_event("evt_clock", "cam_1", "2026-01-01T00:00:00.000Z")).ok());
+  ASSERT_TRUE(begin("evt_clock", kBase).ok());
+  auto fetched = event_repo_->get("evt_clock");
+  ASSERT_TRUE(fetched.ok() && fetched.value().has_value());
+  EXPECT_EQ(fetched.value()->updated_at_utc, "2026-05-01T12:34:56.789Z");
+  service_->tick(kBase + 1);
+  service_->flush();
+  fetched = event_repo_->get("evt_clock");
+  ASSERT_TRUE(fetched.ok() && fetched.value().has_value());
+  EXPECT_EQ(fetched.value()->clip_status, "ready");
+  EXPECT_EQ(fetched.value()->updated_at_utc, "2026-05-01T12:34:56.789Z");
+  service_->stop();
+}
+
+TEST_F(EvidenceServiceTest, ConcurrentDuplicateStartIsRejectedBeforeWrites) {
+  EvidenceSettings settings = default_settings();
+  settings.post_seconds = 5.0;
+  auto options = base_options(settings);
+  options.encoders.push_back(std::make_unique<StubClipEncoder>());
+  service_ = std::make_unique<EvidenceService>(std::move(options));
+  service_->configure_camera(camera_context(settings));
+  ASSERT_TRUE(service_->start().ok());
+  offer(0, kBase - 200, 1, true);
+  service_->flush();
+  ASSERT_TRUE(event_repo_->insert(make_event("evt_race", "cam_1", "2026-01-01T00:00:00.000Z")).ok());
+
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::atomic<int> successes{0};
+  std::atomic<int> duplicates{0};
+  auto attempt = [&] {
+    ready.fetch_add(1);
+    while (!go.load()) {
+      std::this_thread::yield();
+    }
+    EvidenceEventStart start;
+    start.camera_id = "cam_1";
+    start.event_id = "evt_race";
+    start.rule_name = "Race";
+    start.bgr = make_bgr(320, 240, 0);
+    start.boxes.push_back(sample_box());
+    start.confirmed_wall_ms = kBase;
+    const Status status = service_->begin_event(std::move(start));
+    if (status.ok()) {
+      successes.fetch_add(1);
+    } else if (status.error().code == ErrorCode::invalid_argument) {
+      duplicates.fetch_add(1);
+    }
+  };
+  std::thread first(attempt);
+  std::thread second(attempt);
+  while (ready.load() < 2) {
+    std::this_thread::yield();
+  }
+  go.store(true);
+  first.join();
+  second.join();
+  EXPECT_EQ(successes.load(), 1);
+  EXPECT_EQ(duplicates.load(), 1);
+  EXPECT_EQ(service_->active_session_count(), 1U);
+  EXPECT_EQ(count_files(data_dir_ / "tmp" / "event_evt_race"), 1U);
+  service_->stop();
+}

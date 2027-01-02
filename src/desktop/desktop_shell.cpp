@@ -27,6 +27,8 @@
 
 #include "WebView2.h"
 #include "app/runtime.hpp"
+#include "core/atomic_file.hpp"
+#include "desktop/desktop_policy.hpp"
 #include "desktop/desktop_util.hpp"
 #include "desktop/resource.hpp"
 #include "desktop/tray.hpp"
@@ -77,19 +79,6 @@ struct AppWindow {
 };
 
 int scale_for_dpi(int value, UINT dpi) { return MulDiv(value, static_cast<int>(dpi), 96); }
-
-std::wstring compute_origin(const std::wstring& url) {
-  const std::size_t scheme_end = url.find(L"://");
-  if (scheme_end == std::wstring::npos) {
-    return {};
-  }
-  const std::size_t authority_start = scheme_end + 3;
-  const std::size_t path_start = url.find_first_of(L"/?#", authority_start);
-  if (path_start == std::wstring::npos) {
-    return url;
-  }
-  return url.substr(0, path_start);
-}
 
 std::wstring trim_ascii(std::string text) {
   const auto not_space = [](char ch) {
@@ -254,7 +243,7 @@ class DesktopShell {
       while (!base_url_.empty() && base_url_.back() == L'/') {
         base_url_.pop_back();
       }
-      origin_ = compute_origin(base_url_);
+      origin_ = widen(sentinel::desktop::compute_origin(narrow(base_url_)));
       if (base_url_.empty() || origin_.empty()) {
         show_fatal(L"The --attach URL is not valid.");
         exit_code = sentinel::app::kExitUsage;
@@ -314,7 +303,7 @@ class DesktopShell {
       return false;
     }
     base_url_ = L"http://127.0.0.1:" + std::to_wstring(port);
-    origin_ = base_url_;
+    origin_ = widen(sentinel::desktop::compute_origin(narrow(base_url_)));
     setup_token_ = widen(runtime_->setup_token());
     return true;
   }
@@ -425,14 +414,9 @@ class DesktopShell {
     } catch (const std::exception&) {
       // Keep the original example text; runtime validation reports the problem.
     }
-    std::error_code dir_ec;
-    std::filesystem::create_directories(config_path_.parent_path(), dir_ec);
-    std::ofstream output(config_path_, std::ios::binary | std::ios::trunc);
-    if (!output) {
-      return false;
-    }
-    output << text;
-    return output.good();
+    const core::Status written =
+        core::write_file_atomic(config_path_, text, /*owner_only=*/true);
+    return written.ok();
   }
 
   std::wstring read_attach_setup_token() const {
@@ -514,53 +498,37 @@ class DesktopShell {
   }
 
   bool load_window_settings(int& x, int& y, int& w, int& h, bool& maximized) const {
-    const std::string text = read_text_file(settings_path_);
-    if (text.empty()) {
+    const auto settings = read_window_settings_file(settings_path_);
+    if (!settings.has_value()) {
       return false;
     }
-    try {
-      const json root = json::parse(text);
-      if (!root.contains("window") || !root.at("window").is_object()) {
-        return false;
-      }
-      const json& wnd = root.at("window");
-      if (!wnd.contains("x") || !wnd.contains("y") || !wnd.contains("width") ||
-          !wnd.contains("height")) {
-        return false;
-      }
-      const int sx = wnd.at("x").get<int>();
-      const int sy = wnd.at("y").get<int>();
-      const int sw = wnd.at("width").get<int>();
-      const int sh = wnd.at("height").get<int>();
-      if (sw < 800 || sh < 600 || sw > 20000 || sh > 20000) {
-        return false;
-      }
-      RECT candidate{sx, sy, sx + sw, sy + sh};
-      if (MonitorFromRect(&candidate, MONITOR_DEFAULTTONULL) == nullptr) {
-        return false;
-      }
-      const HMONITOR monitor = MonitorFromRect(&candidate, MONITOR_DEFAULTTONEAREST);
-      MONITORINFO info{};
-      info.cbSize = sizeof(info);
-      if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
-        RECT intersection{};
-        if (!IntersectRect(&intersection, &candidate, &info.rcWork)) {
-          return false;
-        }
-        if ((intersection.right - intersection.left) < 120 ||
-            (intersection.bottom - intersection.top) < 80) {
-          return false;
-        }
-      }
-      x = sx;
-      y = sy;
-      w = sw;
-      h = sh;
-      maximized = wnd.value("maximized", false);
-      return true;
-    } catch (const std::exception&) {
+    const int sx = settings->x;
+    const int sy = settings->y;
+    const int sw = settings->width;
+    const int sh = settings->height;
+    RECT candidate{sx, sy, sx + sw, sy + sh};
+    if (MonitorFromRect(&candidate, MONITOR_DEFAULTTONULL) == nullptr) {
       return false;
     }
+    const HMONITOR monitor = MonitorFromRect(&candidate, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+      RECT intersection{};
+      if (!IntersectRect(&intersection, &candidate, &info.rcWork)) {
+        return false;
+      }
+      if ((intersection.right - intersection.left) < 120 ||
+          (intersection.bottom - intersection.top) < 80) {
+        return false;
+      }
+    }
+    x = sx;
+    y = sy;
+    w = sw;
+    h = sh;
+    maximized = settings->maximized;
+    return true;
   }
 
   void save_window_settings() const {
@@ -586,31 +554,16 @@ class DesktopShell {
     }
     const int width = normal.right - normal.left;
     const int height = normal.bottom - normal.top;
-    if (width < 400 || height < 300) {
+    if (width < 800 || height < 600) {
       return;
     }
-    json root = json::object();
-    const std::string existing = read_text_file(settings_path_);
-    if (!existing.empty()) {
-      try {
-        const json parsed = json::parse(existing);
-        if (parsed.is_object()) {
-          root = parsed;
-        }
-      } catch (const std::exception&) {
-      }
-    }
-    root["window"] = {{"x", normal.left},
-                      {"y", normal.top},
-                      {"width", width},
-                      {"height", height},
-                      {"maximized", maximized}};
-    std::error_code ec;
-    std::filesystem::create_directories(settings_path_.parent_path(), ec);
-    std::ofstream output(settings_path_, std::ios::binary | std::ios::trunc);
-    if (output) {
-      output << root.dump(2) << "\n";
-    }
+    WindowSettings settings;
+    settings.x = normal.left;
+    settings.y = normal.top;
+    settings.width = width;
+    settings.height = height;
+    settings.maximized = maximized;
+    (void)save_window_settings_file(settings_path_, settings);
   }
 
   void start_webview(AppWindow* window) {
@@ -627,8 +580,12 @@ class DesktopShell {
     callbacks.new_window_requested = [this](const std::wstring& uri, bool user_initiated) {
       handle_new_window(uri, user_initiated);
     };
-    callbacks.web_message_received = [this, hwnd](const std::string& message) {
-      handle_web_message(hwnd, message);
+    callbacks.navigation_starting = [this](const std::wstring& uri, bool user_initiated) {
+      return handle_navigation_starting(uri, user_initiated);
+    };
+    callbacks.web_message_received = [this, hwnd](const std::string& message,
+                                                  const std::wstring& source_uri) {
+      handle_web_message(hwnd, message, source_uri);
     };
     callbacks.process_failed = [hwnd](int kind) {
       PostMessageW(hwnd, kMsgProcessFailed, static_cast<WPARAM>(kind), 0);
@@ -839,28 +796,29 @@ class DesktopShell {
   }
 
   bool is_same_origin(const std::wstring& uri) const {
-    if (origin_.empty() || uri.size() < origin_.size()) {
-      return false;
-    }
-    for (std::size_t i = 0; i < origin_.size(); ++i) {
-      if (std::towlower(static_cast<wint_t>(uri[i])) !=
-          std::towlower(static_cast<wint_t>(origin_[i]))) {
-        return false;
-      }
-    }
-    if (uri.size() == origin_.size()) {
-      return true;
-    }
-    const wchar_t next = uri[origin_.size()];
-    return next == L'/' || next == L'?' || next == L'#';
+    return sentinel::desktop::same_origin(narrow(origin_), narrow(uri));
   }
 
   bool is_guard_url(const std::wstring& url) const {
-    if (!is_same_origin(url)) {
+    return sentinel::desktop::is_guard_url(narrow(origin_), narrow(url));
+  }
+
+  bool open_external_url(const std::wstring& uri) const {
+    if (!is_safe_external_url(narrow(uri))) {
       return false;
     }
-    const std::wstring remainder = url.substr(origin_.size());
-    return remainder.rfind(L"/guard", 0) == 0;
+    ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return true;
+  }
+
+  bool handle_navigation_starting(const std::wstring& uri, bool user_initiated) {
+    if (is_same_origin(uri)) {
+      return true;
+    }
+    if (user_initiated) {
+      (void)open_external_url(uri);
+    }
+    return false;
   }
 
   void handle_new_window(const std::wstring& uri, bool user_initiated) {
@@ -869,13 +827,14 @@ class DesktopShell {
       open_app_window(uri, /*is_main=*/false, /*show=*/true);
       return;
     }
-    if (uri.rfind(L"http://", 0) == 0 || uri.rfind(L"https://", 0) == 0 ||
-        uri.rfind(L"mailto:", 0) == 0) {
-      ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    }
+    (void)open_external_url(uri);
   }
 
-  void handle_web_message(HWND hwnd, const std::string& text) {
+  void handle_web_message(HWND hwnd, const std::string& text,
+                          const std::wstring& source_uri) {
+    if (!is_same_origin(source_uri)) {
+      return;
+    }
     try {
       const json message = json::parse(text);
       if (!message.is_object()) {

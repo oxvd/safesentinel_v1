@@ -302,6 +302,23 @@ Result<Database::Transaction> Database::begin_transaction() {
   return transaction;
 }
 
+Result<Database::Transaction> Database::begin_read_transaction() const {
+  std::unique_lock<std::recursive_mutex> lock(*mutex_);
+  if (db_ == nullptr) {
+    return Error{ErrorCode::db_error, "database connection is not open",
+                 "begin_read_transaction"};
+  }
+  const Status begun = exec("BEGIN DEFERRED");
+  if (!begun) {
+    return Error{begun.error().code, begun.error().message, begun.error().context};
+  }
+  Transaction transaction;
+  transaction.db_ = const_cast<Database*>(this);
+  transaction.lock_ = std::move(lock);
+  transaction.active_ = true;
+  return transaction;
+}
+
 Result<Database> Database::open(const std::filesystem::path& file, const SqliteOptions& options) {
   if (options.busy_timeout_ms < 0) {
     return Error{ErrorCode::invalid_argument, "busy_timeout_ms must not be negative", "sqlite open"};
@@ -431,9 +448,12 @@ Result<Statement> Database::prepare(std::string_view sql) const {
 
 Result<std::string> Database::pragma(std::string_view name) const {
   std::lock_guard<std::recursive_mutex> lock(*mutex_);
-  const bool valid = !name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c) {
-    return std::isalnum(c) != 0 || c == '_' || c == ' ';
-  });
+  const bool valid = !name.empty() && name.size() <= 64U &&
+                     (std::isalpha(static_cast<unsigned char>(name.front())) != 0 ||
+                      name.front() == '_') &&
+                     std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                       return std::isalnum(c) != 0 || c == '_';
+                     });
   if (!valid) {
     return Error{ErrorCode::invalid_argument, "pragma name must be a plain identifier",
                  std::string(name)};

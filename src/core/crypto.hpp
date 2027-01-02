@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,6 +28,27 @@ Result<std::vector<std::uint8_t>> from_hex(std::string_view hex);
 // --- Hashing / MAC ----------------------------------------------------------
 std::string sha256_hex(std::span<const std::uint8_t> data);
 std::string sha256_hex(std::string_view data);
+
+// Streaming SHA-256 for large files (model integrity checks) without buffering
+// the whole input in memory. Not thread-safe; one instance per caller.
+class Sha256Hasher {
+ public:
+  Sha256Hasher();
+  ~Sha256Hasher();
+  Sha256Hasher(const Sha256Hasher&) = delete;
+  Sha256Hasher& operator=(const Sha256Hasher&) = delete;
+  Sha256Hasher(Sha256Hasher&&) noexcept;
+  Sha256Hasher& operator=(Sha256Hasher&&) noexcept;
+
+  void update(std::span<const std::uint8_t> data);
+  void update(std::string_view data);
+  // Finalizes and returns lowercase hex. The hasher is reset to empty state.
+  std::string final_hex();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 std::string hmac_sha256_hex(std::span<const std::uint8_t> key,
                             std::span<const std::uint8_t> message);
 std::string hmac_sha256_hex(std::string_view key, std::string_view message);
